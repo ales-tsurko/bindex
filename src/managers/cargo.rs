@@ -1,0 +1,131 @@
+//! Cargo install metadata.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+use serde::Deserialize;
+
+use crate::{
+    error::Result,
+    managers::{Classified, Environment, Manager, ManagerBackend, Metadata, PackageMeta},
+};
+
+#[derive(Debug, Deserialize)]
+struct CargoInstalls {
+    #[serde(default)]
+    installs: BTreeMap<String, CargoInstall>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoInstall {
+    #[serde(default)]
+    bins: Vec<String>,
+}
+
+/// Cargo backend.
+#[derive(Debug)]
+pub(crate) struct CargoManager;
+
+impl ManagerBackend for CargoManager {
+    fn kind(&self) -> Manager {
+        Manager::Cargo
+    }
+
+    fn bin_dirs(&self, environment: &Environment) -> Vec<PathBuf> {
+        vec![environment.cargo_home.join("bin")]
+    }
+
+    fn load(&self, environment: &Environment) -> Result<BTreeMap<String, PackageMeta>> {
+        load(&environment.cargo_home)
+    }
+
+    fn classify(
+        &self,
+        environment: &Environment,
+        canonical: &Path,
+        binary: &str,
+        metadata: &Metadata,
+    ) -> Option<Classified> {
+        let bin = environment.cargo_home.join("bin");
+        if !canonical.starts_with(bin) {
+            return None;
+        }
+        let meta = metadata.get(Manager::Cargo, binary);
+        Some(Classified::from_meta(meta, None))
+    }
+}
+
+/// Load binary ownership from Cargo's install record.
+pub(crate) fn load(cargo_home: &Path) -> Result<BTreeMap<String, PackageMeta>> {
+    let path = cargo_home.join(".crates2.json");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error.into()),
+    };
+    parse(&text)
+}
+
+fn parse(text: &str) -> Result<BTreeMap<String, PackageMeta>> {
+    let installs: CargoInstalls = serde_json::from_str(text)?;
+    let mut metadata = BTreeMap::new();
+
+    for (key, install) in installs.installs {
+        let mut parts = key.split_whitespace();
+        let Some(package) = parts.next() else {
+            continue;
+        };
+        let version = parts.next().map(str::to_owned);
+
+        for binary in install.bins {
+            metadata.insert(
+                binary,
+                PackageMeta {
+                    package: package.to_owned(),
+                    version: version.clone(),
+                    description: None,
+                },
+            );
+        }
+    }
+
+    Ok(metadata)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn loads_from_a_cargo_home() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            directory.path().join(".crates2.json"),
+            r#"{"installs":{"tool 1.0.0 (registry+https://example.invalid/index)":{"bins":["tool"]}}}"#,
+        )
+        .expect("crates");
+        let metadata = super::load(directory.path()).expect("metadata");
+        assert_eq!(metadata.get("tool").expect("tool").package, "tool");
+    }
+
+    #[test]
+    fn maps_bins_to_crate_and_version() {
+        let json = r#"
+        {
+          "installs": {
+            "cargo-binstall 1.26.0 (registry+https://example.invalid/index)": {
+              "bins": ["cargo-binstall"]
+            }
+          }
+        }
+        "#;
+        let metadata = parse(json).expect("valid cargo metadata");
+        let entry = metadata.get("cargo-binstall").expect("bin");
+        assert_eq!(entry.package, "cargo-binstall");
+        assert_eq!(entry.version.as_deref(), Some("1.26.0"));
+    }
+}
