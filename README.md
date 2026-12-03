@@ -1,16 +1,20 @@
 # bindex
 
-Index the binaries installed on your machine by package and purpose.
+Build an index of the binaries installed on your machine.
 
-`bindex` reads local package metadata from Homebrew, Cargo, npm, Bun, and uv,
-maps each executable back to its package, and can fall back to the first useful
-`--help` line. Search is case-insensitive across the binary name, package name,
-and description.
+`bindex` reads package metadata from Homebrew, Cargo, npm, Bun, and uv, maps
+each executable to its package, and writes a JSON index. Packages without a
+description fall back to the first useful `--help` line.
+
+The index exists so tools and scripts can build command pickers that search more
+than a command name. A picker can match package, manager, version, and
+description too. `bindex` only builds and prints the index, which you can supply
+to `fzf` [for example](examples/bindex-pick) to implement a command picker.
 
 ```text
-$ bindex search agent
-agent-top  agent-top  brew  0.32.0  htop for local coding agents  /opt/homebrew/bin/agent-top
-codex      @openai/codex  bun  0.172.0  Codex CLI is a coding agent  ~/.bun/bin/codex
+$ bindex list | head
+agent-top  agent-top      Homebrew  0.32.0   htop for local coding agents  /opt/homebrew/bin/agent-top
+codex      @openai/codex  Bun       0.172.0  Codex CLI is a coding agent  ~/.bun/bin/codex
 ```
 
 
@@ -19,8 +23,7 @@ codex      @openai/codex  bun  0.172.0  Codex CLI is a coding agent  ~/.bun/bin/
 ## Install
 
 ```sh
-cargo build --release
-install -m 755 target/release/bindex ~/.local/bin/bindex
+cargo install --path . --locked
 bindex update
 ```
 
@@ -35,33 +38,43 @@ descriptions. Later runs reuse cached help output.
 ```sh
 bindex update           # rebuild the index
 bindex update --no-probe
-bindex search <terms>   # print matching TSV rows
-bindex list             # print the whole index
-bindex pick             # choose with fzf, print the binary
+bindex list             # print the index as TSV
 bindex config           # show the effective configuration
 ```
 
-Rows use these fields:
+`list` rows use these fields:
 
 ```text
 binary  package  manager  version  description  path
 ```
 
-Multiple search terms are ANDed. A quoted phrase is split into separate terms:
+The index is written as JSON to the cache directory. `bindex config` prints the
+exact path.
+
+
+
+
+## Use with fzf
+
+`bindex` does not call fzf. Pipe the TSV view into it:
 
 ```sh
-bindex search "git worktree"
+bindex list | fzf --delimiter=$'\t' --with-nth=1,2,3,5 --accept-nth=1
 ```
 
-`bindex pick` needs `fzf`. It displays the binary, package, manager, and
-description, and prints only the selected binary.
+`--accept-nth` requires fzf 0.53 or newer. Without it, fzf prints the whole
+selected row.
+
+[examples/bindex-pick](examples/bindex-pick) is a complete POSIX sh integration.
+It serves the cache immediately, refreshes it in the background, and prints only
+the selected binary. Set `BINDEX_PICK_TTL` to change the freshness window.
 
 
 
 
 ## Configuration
 
-`bindex config` shows which file and values are in effect. The file is
+`bindex config` shows the file and values in effect. The file is
 `bindex/config.toml` under the platform configuration directory.
 
 ```toml
@@ -81,47 +94,25 @@ Environment variables override the file:
 
 
 
-## How it works
-
-`bindex` scans `PATH` and the manager bin directories. It resolves symlinks and
-classifies the real path:
-
-- Homebrew: `<brew prefix>/Cellar/<formula>/`
-- Cargo: `$CARGO_HOME/bin`
-- npm: the global `node_modules` tree
-- Bun: `$BUN_INSTALL/install/global/node_modules`
-- uv: `$UV_TOOL_DIR` or `~/.local/share/uv/tools`
-
-Each manager implements the `ManagerBackend` trait. `Managers` composes the
-enabled backends, and `Metadata` stores their records by manager. The first
-`PATH` match wins. Package metadata supplies the package, version, and
-description. When no description exists, `bindex` runs `--help` with a clean
-environment, no TTY, and a hard timeout. It keeps the first useful line. A
-result is cached by real path, size, and modification time, so only new or
-changed binaries are probed again.
-
-
-
-
 ## Limitations
 
 - System directories (`/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`) and macOS `.app`
-  bundles are skipped. The index covers tools you installed yourself.
+  bundles are skipped. These are OS-owned binaries with no package metadata, and
+  probing them adds noise. User-writable paths such as `/usr/local/bin` and
+  `~/.local/bin` are indexed.
 - `--help` probes execute installed binaries. Use `--no-probe` when that is not
   acceptable.
 - Cargo install metadata has no description, so Cargo tools usually rely on
   `--help`.
-- The index is a snapshot. Run `bindex update` after installing or removing
-  tools.
-- `bindex pick` requires fzf 0.53 or newer for `--accept-nth`.
+- The index is a snapshot. `bindex update` refreshes it. The example integration
+  refreshes it in the background.
 
 
 
 
 ## Development
 
-The project uses `just` for local and CI commands. Run `just init` once to
-install the development tools, then `just help` to list recipes.
+Run `just init` once, then `just help` to list recipes.
 
 | Command | Description |
 | --- | --- |
@@ -129,7 +120,7 @@ install the development tools, then `just help` to list recipes.
 | `just build` | build the workspace |
 | `just run [ARGS...]` | run the executable |
 | `just test [ARGS...]` | run tests with nextest |
-| `just lint` | check Clippy, formatting, Markdown, and rustdoc |
+| `just lint` | check Clippy, formatting, Markdown, rustdoc, and the example |
 | `just fmt` | format Rust and Markdown |
 | `just code-health` | check duplicates, unused deps, and coverage/CRAP |
 

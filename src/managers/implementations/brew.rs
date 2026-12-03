@@ -8,12 +8,10 @@ use std::{
 
 use serde::Deserialize;
 
+use super::first_component;
 use crate::{
     error::{Error, Result},
-    managers::{
-        Classified, Environment, Manager, ManagerBackend, Metadata, PackageMeta, first_component,
-    },
-    text::sanitize_field,
+    managers::{Classified, Environment, ManagerBackend, Metadata, PackageMeta, sanitize_field},
 };
 
 #[derive(Debug, Deserialize)]
@@ -50,8 +48,12 @@ struct Installed {
 pub(crate) struct BrewManager;
 
 impl ManagerBackend for BrewManager {
-    fn kind(&self) -> Manager {
-        Manager::Brew
+    fn id(&self) -> &'static str {
+        "sh.brew"
+    }
+
+    fn name(&self) -> &'static str {
+        "Homebrew"
     }
 
     fn bin_dirs(&self, environment: &Environment) -> Vec<PathBuf> {
@@ -76,7 +78,7 @@ impl ManagerBackend for BrewManager {
         let cellar = environment.brew_cellar.as_ref()?;
         let relative = canonical.strip_prefix(cellar).ok()?;
         let formula = first_component(relative)?;
-        let meta = metadata.get(Manager::Brew, &formula);
+        let meta = metadata.get(self.id(), &formula);
         Some(Classified::from_meta(meta, Some(formula)))
     }
 }

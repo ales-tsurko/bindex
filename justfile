@@ -65,6 +65,7 @@ lint:
     cargo +nightly fmt --check --all || status=$?; \
     rumdl check . || status=$?; \
     rumdl fmt --check . || status=$?; \
+    sh -n examples/bindex-pick || status=$?; \
     RUSTDOCFLAGS="-D warnings" cargo doc {{cargo-packages}} --all-features \
         --no-deps --document-private-items || status=$?; \
     exit $status

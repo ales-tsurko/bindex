@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use crate::{
     error::Result,
-    managers::{Classified, Environment, Manager, ManagerBackend, Metadata, PackageMeta},
+    managers::{Classified, Environment, ManagerBackend, Metadata, PackageMeta},
 };
 
 #[derive(Debug, Deserialize)]
@@ -31,8 +31,12 @@ struct CargoInstall {
 pub(crate) struct CargoManager;
 
 impl ManagerBackend for CargoManager {
-    fn kind(&self) -> Manager {
-        Manager::Cargo
+    fn id(&self) -> &'static str {
+        "org.rust-lang.cargo"
+    }
+
+    fn name(&self) -> &'static str {
+        "Cargo"
     }
 
     fn bin_dirs(&self, environment: &Environment) -> Vec<PathBuf> {
@@ -54,7 +58,7 @@ impl ManagerBackend for CargoManager {
         if !canonical.starts_with(bin) {
             return None;
         }
-        let meta = metadata.get(Manager::Cargo, binary);
+        let meta = metadata.get(self.id(), binary);
         Some(Classified::from_meta(meta, None))
     }
 }

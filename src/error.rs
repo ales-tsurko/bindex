@@ -62,10 +62,6 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
-
-    /// The interactive picker failed.
-    #[error("fzf exited with status {0}")]
-    Fzf(i32),
 }
 
 /// Result type used throughout bindex.

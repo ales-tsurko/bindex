@@ -1,4 +1,4 @@
-//! Index construction, ownership, and entry model.
+//! Index construction and ownership resolution.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -6,43 +6,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::{Deserialize, Serialize};
-
 use crate::{
-    cache::{Cache, HelpRecord, path_key},
     config::Config,
     error::Result,
     fsutil::{canonicalize, is_app_path, is_executable, is_system_dir},
-    managers::{Environment, Manager, Managers, Metadata},
-    probe::{fingerprint, probe_requests},
-    text::sanitize_field,
+    managers::{Environment, Managers, Metadata},
+    probe::{Fingerprint, fingerprint, probe_requests},
 };
-
-/// One indexed executable.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Entry {
-    pub(crate) binary: String,
-    pub(crate) package: Option<String>,
-    pub(crate) manager: Manager,
-    pub(crate) version: Option<String>,
-    pub(crate) description: Option<String>,
-    pub(crate) path: PathBuf,
-}
-
-impl Entry {
-    /// Render one entry as a tab-separated line.
-    pub(crate) fn to_tsv(&self) -> String {
-        format!(
-            "{}\t{}\t{}\t{}\t{}\t{}",
-            self.binary,
-            self.package.as_deref().unwrap_or_default(),
-            self.manager.as_str(),
-            self.version.as_deref().unwrap_or_default(),
-            self.description.as_deref().unwrap_or_default(),
-            self.path.display()
-        )
-    }
-}
+use super::{
+    cache::{Cache, HelpRecord, path_key},
+    entry::Entry,
+};
 
 struct Candidate {
     entry: Entry,
@@ -94,58 +68,35 @@ impl<'a> IndexBuilder<'a> {
     }
 
     fn scan_dir(&mut self, directory: &Path) {
-        let directory = canonicalize(directory);
-        if !self.seen_dirs.insert(directory.clone()) {
+        let Some(directory) = self.register_directory(directory) else {
             return;
-        }
-
-        let entries = match fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(_) => return,
         };
 
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => continue,
-            };
-            let path = entry.path();
-            let file_type = match entry.file_type() {
-                Ok(file_type) => file_type,
-                Err(_) => continue,
-            };
-            if !file_type.is_file() && !file_type.is_symlink() {
-                continue;
-            }
-            let metadata = match fs::metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(_) => continue,
-            };
-            if !metadata.is_file() || !is_executable(&path, &metadata) {
-                continue;
-            }
-            if is_app_path(&path) {
-                continue;
-            }
-            let Some(binary) = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-            else {
-                continue;
-            };
-            if binary.is_empty() {
-                continue;
-            }
-
-            let canonical = canonicalize(&path);
-            let entry = self.classify(&path, &canonical, &binary);
-            let needs_help = entry.description.is_none();
-            self.candidates.entry(binary).or_insert(Candidate {
-                entry,
-                canonical,
-                needs_help,
-            });
+        for path in executable_paths(&directory) {
+            self.add_candidate(&path);
         }
+    }
+
+    fn register_directory(&mut self, directory: &Path) -> Option<PathBuf> {
+        let directory = canonicalize(directory);
+        self.seen_dirs
+            .insert(directory.clone())
+            .then_some(directory)
+    }
+
+    fn add_candidate(&mut self, path: &Path) {
+        let Some(binary) = binary_name(path) else {
+            return;
+        };
+        let canonical = canonicalize(path);
+        let entry = self.classify(path, &canonical, &binary);
+        let needs_help = entry.description.is_none();
+
+        self.candidates.entry(binary).or_insert(Candidate {
+            entry,
+            canonical,
+            needs_help,
+        });
     }
 
     fn classify(&self, path: &Path, canonical: &Path, binary: &str) -> Entry {
@@ -158,29 +109,46 @@ impl<'a> IndexBuilder<'a> {
                 package: classified.package,
                 manager,
                 version: classified.version,
-                description: classified.description.as_deref().and_then(sanitize_field),
+                description: classified.description,
                 path: path.to_path_buf(),
             };
         }
 
-        Entry {
-            binary: String::from(binary),
-            package: None,
-            manager: Manager::Unmanaged,
-            version: None,
-            description: None,
-            path: path.to_path_buf(),
-        }
+        Entry::unmanaged(String::from(binary), path)
     }
 
     fn finish(mut self, no_probe: bool) -> Result<Cache> {
-        let old_help = Cache::load(&self.config.cache_file())?
-            .map(|cache| cache.help)
-            .unwrap_or_default();
-
+        let old_help = self.old_help()?;
         let mut requests = BTreeMap::new();
         let mut resolved = BTreeMap::new();
 
+        self.resolve_cached_help(&old_help, &mut requests, &mut resolved);
+        if !no_probe {
+            resolved.extend(self.probe_help(&requests));
+        }
+        self.apply_help(&resolved);
+
+        let entries = self
+            .candidates
+            .into_values()
+            .map(|candidate| candidate.entry)
+            .collect();
+
+        Ok(Cache::new(entries, resolved))
+    }
+
+    fn old_help(&self) -> Result<BTreeMap<String, HelpRecord>> {
+        Ok(Cache::load(&self.config.cache_file())?
+            .map(|cache| cache.help)
+            .unwrap_or_default())
+    }
+
+    fn resolve_cached_help(
+        &mut self,
+        old_help: &BTreeMap<String, HelpRecord>,
+        requests: &mut BTreeMap<PathBuf, Fingerprint>,
+        resolved: &mut BTreeMap<String, HelpRecord>,
+    ) {
         for candidate in self.candidates.values_mut() {
             if !candidate.needs_help {
                 continue;
@@ -201,31 +169,43 @@ impl<'a> IndexBuilder<'a> {
 
             requests.insert(candidate.canonical.clone(), print);
         }
+    }
 
-        if !no_probe && !requests.is_empty() {
-            let request_list = requests
-                .iter()
-                .map(|(path, print)| (path.clone(), *print))
-                .collect::<Vec<_>>();
-            let results = probe_requests(
-                &request_list,
-                self.config.probe_timeout(),
-                self.config.jobs(),
-            );
-
-            for (path, description) in results {
-                let Some(print) = requests.get(&path) else {
-                    continue;
-                };
-                let record = HelpRecord {
-                    size: print.size,
-                    modified_ms: print.modified_ms,
-                    description,
-                };
-                resolved.insert(path_key(&path), record);
-            }
+    fn probe_help(
+        &self,
+        requests: &BTreeMap<PathBuf, Fingerprint>,
+    ) -> BTreeMap<String, HelpRecord> {
+        if requests.is_empty() {
+            return BTreeMap::new();
         }
 
+        let request_list = requests
+            .iter()
+            .map(|(path, print)| (path.clone(), *print))
+            .collect::<Vec<_>>();
+        let results = probe_requests(
+            &request_list,
+            self.config.probe_timeout(),
+            self.config.jobs(),
+        );
+
+        results
+            .into_iter()
+            .filter_map(|(path, description)| {
+                let print = requests.get(&path)?;
+                Some((
+                    path_key(&path),
+                    HelpRecord {
+                        size: print.size,
+                        modified_ms: print.modified_ms,
+                        description,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    fn apply_help(&mut self, resolved: &BTreeMap<String, HelpRecord>) {
         for candidate in self.candidates.values_mut() {
             if !candidate.needs_help {
                 continue;
@@ -235,28 +215,48 @@ impl<'a> IndexBuilder<'a> {
                 candidate.entry.description = record.description.clone();
             }
         }
-
-        let entries = self
-            .candidates
-            .into_values()
-            .map(|candidate| candidate.entry)
-            .collect();
-
-        Ok(Cache::new(entries, resolved))
     }
+}
+
+fn executable_paths(directory: &Path) -> Vec<PathBuf> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
+    };
+
+    entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let file_type = entry.file_type().ok()?;
+            if !file_type.is_file() && !file_type.is_symlink() {
+                return None;
+            }
+            let metadata = fs::metadata(&path).ok()?;
+            if !metadata.is_file() || !is_executable(&path, &metadata) {
+                return None;
+            }
+            (!is_app_path(&path)).then_some(path)
+        })
+        .collect()
+}
+
+fn binary_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    (!name.is_empty()).then_some(name)
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
         collections::{BTreeMap, HashSet},
-        path::{Path, PathBuf},
+        path::Path,
     };
 
-    use super::{Entry, IndexBuilder};
+    use super::{IndexBuilder, executable_paths};
     use crate::{
         config::Config,
-        managers::{Environment, Manager, Managers, Metadata, PackageMeta},
+        managers::{Environment, ManagerMetadata, Managers, Metadata, PackageMeta},
     };
 
     fn environment(root: &Path) -> Environment {
@@ -279,16 +279,16 @@ mod tests {
             description: Some(String::from(description)),
         };
         let mut metadata = Metadata::default();
+        metadata.insert("sh.brew", "formula", meta("formula", "1.0", "Brew tool"));
+        metadata.insert("sh.astral.uv", "tool", meta("tool", "2.0", "Uv tool"));
         metadata.insert(
-            Manager::Brew,
-            "formula",
-            meta("formula", "1.0", "Brew tool"),
+            "com.npmjs.npm",
+            "tool",
+            meta("@scope/tool", "3.0", "Npm tool"),
         );
-        metadata.insert(Manager::Uv, "tool", meta("tool", "2.0", "Uv tool"));
-        metadata.insert(Manager::Npm, "tool", meta("@scope/tool", "3.0", "Npm tool"));
-        metadata.insert(Manager::Bun, "tool", meta("bun-tool", "4.0", "Bun tool"));
+        metadata.insert("sh.bun", "tool", meta("bun-tool", "4.0", "Bun tool"));
         metadata.insert(
-            Manager::Cargo,
+            "org.rust-lang.cargo",
             "tool",
             meta("cargo-tool", "5.0", "Cargo tool"),
         );
@@ -323,19 +323,6 @@ mod tests {
     }
 
     #[test]
-    fn renders_tsv_fields() {
-        let entry = Entry {
-            binary: String::from("tool"),
-            package: None,
-            manager: Manager::Unmanaged,
-            version: None,
-            description: None,
-            path: PathBuf::from("/bin/tool"),
-        };
-        assert_eq!(entry.to_tsv(), "tool\t\tunmanaged\t\t\t/bin/tool");
-    }
-
-    #[test]
     fn classifies_manager_paths() {
         let directory = tempfile::tempdir().expect("temp dir");
         let root = directory.path();
@@ -347,7 +334,7 @@ mod tests {
             &root.join("brew/Cellar/formula/1.0/bin/tool"),
             "tool",
         );
-        assert_eq!(brew.manager, Manager::Brew);
+        assert_eq!(brew.manager, ManagerMetadata::new("sh.brew", "Homebrew"));
         assert_eq!(brew.package.as_deref(), Some("formula"));
         assert_eq!(brew.description.as_deref(), Some("Brew tool"));
 
@@ -356,7 +343,7 @@ mod tests {
             &root.join("uv/tool/bin/tool"),
             "tool",
         );
-        assert_eq!(uv.manager, Manager::Uv);
+        assert_eq!(uv.manager, ManagerMetadata::new("sh.astral.uv", "uv"));
         assert_eq!(uv.package.as_deref(), Some("tool"));
 
         let npm = builder.classify(
@@ -364,7 +351,7 @@ mod tests {
             &root.join("npm/lib/node_modules/@scope/tool/bin/tool"),
             "tool",
         );
-        assert_eq!(npm.manager, Manager::Npm);
+        assert_eq!(npm.manager, ManagerMetadata::new("com.npmjs.npm", "npm"));
         assert_eq!(npm.package.as_deref(), Some("@scope/tool"));
 
         let bun = builder.classify(
@@ -372,7 +359,7 @@ mod tests {
             &root.join("bun/install/global/node_modules/bun-tool/bin/tool"),
             "tool",
         );
-        assert_eq!(bun.manager, Manager::Bun);
+        assert_eq!(bun.manager, ManagerMetadata::new("sh.bun", "Bun"));
         assert_eq!(bun.package.as_deref(), Some("bun-tool"));
 
         let cargo = builder.classify(
@@ -380,13 +367,29 @@ mod tests {
             &root.join("cargo/bin/tool"),
             "tool",
         );
-        assert_eq!(cargo.manager, Manager::Cargo);
+        assert_eq!(
+            cargo.manager,
+            ManagerMetadata::new("org.rust-lang.cargo", "Cargo")
+        );
         assert_eq!(cargo.package.as_deref(), Some("cargo-tool"));
 
         let unmanaged =
             builder.classify(&root.join("other/tool"), &root.join("other/tool"), "tool");
-        assert_eq!(unmanaged.manager, Manager::Unmanaged);
+        assert_eq!(unmanaged.manager, ManagerMetadata::unmanaged());
         assert_eq!(unmanaged.package, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filters_non_executable_entries() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        write_tool(&root.join("tool"), "#!/bin/sh\nexit 0\n");
+        std::fs::write(root.join("plain"), "plain").expect("plain");
+
+        let paths = executable_paths(root);
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].ends_with("tool"));
     }
 
     #[cfg(unix)]
@@ -407,7 +410,7 @@ mod tests {
         assert_eq!(cache.entries.len(), 1);
         let entry = &cache.entries[0];
         assert_eq!(entry.binary, "tool");
-        assert_eq!(entry.manager, Manager::Unmanaged);
+        assert_eq!(entry.manager, ManagerMetadata::unmanaged());
         assert_eq!(entry.description.as_deref(), Some("A useful tool"));
         assert_eq!(cache.help.len(), 1);
     }

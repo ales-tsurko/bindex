@@ -1,15 +1,17 @@
 //! Command-line interface.
 
-use std::{path::PathBuf, time::Instant};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+    time::Instant,
+};
 
 use clap::{Args, Parser, Subcommand};
 
 use crate::{
-    cache::Cache,
     config::Config,
     error::{Error, Result},
-    index::IndexBuilder,
-    output, pick, search,
+    index::{Cache, Entry, IndexBuilder},
 };
 
 #[derive(Debug, Parser)]
@@ -32,12 +34,8 @@ struct Cli {
 enum Command {
     /// Rebuild the index.
     Update(Update),
-    /// Search binaries by name, package, or description.
-    Search(Search),
     /// Print the whole index as TSV.
     List,
-    /// Choose a binary with fzf.
-    Pick,
     /// Print the effective configuration.
     Config,
 }
@@ -47,13 +45,6 @@ struct Update {
     /// Skip `--help` probing.
     #[arg(long)]
     no_probe: bool,
-}
-
-#[derive(Debug, Args)]
-struct Search {
-    /// Terms to match. Multiple terms are combined with AND.
-    #[arg(required = true, num_args = 1..)]
-    terms: Vec<String>,
 }
 
 /// Run the command-line interface.
@@ -70,9 +61,7 @@ fn run_with(cli: Cli, mut config: Config) -> Result<()> {
 
     match cli.command {
         Command::Update(arguments) => update(&config, arguments.no_probe),
-        Command::Search(arguments) => search_entries(&config, &arguments.terms),
         Command::List => list_entries(&config),
-        Command::Pick => pick_entry(&config),
         Command::Config => print_config(&config),
     }
 }
@@ -96,20 +85,25 @@ fn update(config: &Config, no_probe: bool) -> Result<()> {
     Ok(())
 }
 
-fn search_entries(config: &Config, terms: &[String]) -> Result<()> {
-    let cache = load_cache(config)?;
-    let entries = search::filter(&cache.entries, terms);
-    output::write_entries(entries)
-}
-
 fn list_entries(config: &Config) -> Result<()> {
     let cache = load_cache(config)?;
-    output::write_entries(&cache.entries)
+    write_entries(&cache.entries)
 }
 
-fn pick_entry(config: &Config) -> Result<()> {
-    let cache = load_cache(config)?;
-    pick::pick(&cache.entries)
+fn write_entries<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Result<()> {
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+
+    for entry in entries {
+        if let Err(error) = writeln!(output, "{}", entry.to_tsv()) {
+            if error.kind() == io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    }
+
+    Ok(())
 }
 
 fn print_config(config: &Config) -> Result<()> {
@@ -134,7 +128,11 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{Cli, Command, run_with};
-    use crate::{cache::Cache, config::Config, index::Entry, managers::Manager};
+    use crate::{
+        config::Config,
+        index::{Cache, Entry},
+        managers::ManagerMetadata,
+    };
 
     fn cli(command: Command) -> Cli {
         Cli {
@@ -148,7 +146,7 @@ mod tests {
         let entry = Entry {
             binary: String::from("tool"),
             package: Some(String::from("pkg")),
-            manager: Manager::Brew,
+            manager: ManagerMetadata::new("sh.brew", "Homebrew"),
             version: Some(String::from("1.0")),
             description: Some(String::from("A useful tool")),
             path: PathBuf::from("/bin/tool"),
@@ -164,16 +162,6 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let config = config_with_cache(directory.path());
         run_with(cli(Command::List), config).expect("list");
-    }
-
-    #[test]
-    fn searches_entries() {
-        let directory = tempfile::tempdir().expect("temp dir");
-        let config = config_with_cache(directory.path());
-        let command = Command::Search(super::Search {
-            terms: vec![String::from("useful")],
-        });
-        run_with(cli(command), config).expect("search");
     }
 
     #[test]

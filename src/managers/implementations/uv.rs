@@ -7,13 +7,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use super::first_component;
 use crate::{
     error::Result,
     fsutil::is_executable,
-    managers::{
-        Classified, Environment, Manager, ManagerBackend, Metadata, PackageMeta, first_component,
-    },
-    text::sanitize_field,
+    managers::{Classified, Environment, ManagerBackend, Metadata, PackageMeta, sanitize_field},
 };
 
 /// uv backend.
@@ -21,8 +19,12 @@ use crate::{
 pub(crate) struct UvManager;
 
 impl ManagerBackend for UvManager {
-    fn kind(&self) -> Manager {
-        Manager::Uv
+    fn id(&self) -> &'static str {
+        "sh.astral.uv"
+    }
+
+    fn name(&self) -> &'static str {
+        "uv"
     }
 
     fn bin_dirs(&self, environment: &Environment) -> Vec<PathBuf> {
@@ -42,7 +44,7 @@ impl ManagerBackend for UvManager {
     ) -> Option<Classified> {
         let relative = canonical.strip_prefix(&environment.uv_tool_dir).ok()?;
         let tool = first_component(relative)?;
-        let meta = metadata.get(Manager::Uv, binary);
+        let meta = metadata.get(self.id(), binary);
         Some(Classified::from_meta(meta, Some(tool)))
     }
 }

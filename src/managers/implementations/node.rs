@@ -9,13 +9,10 @@ use std::{
 
 use serde_json::Value;
 
+use super::package_from_relative;
 use crate::{
     error::Result,
-    managers::{
-        Classified, Environment, Manager, ManagerBackend, Metadata, PackageMeta,
-        package_from_relative,
-    },
-    text::sanitize_field,
+    managers::{Classified, Environment, ManagerBackend, Metadata, PackageMeta, sanitize_field},
 };
 
 const MAX_DEPTH: usize = 3;
@@ -61,10 +58,17 @@ impl NodeManager {
 }
 
 impl ManagerBackend for NodeManager {
-    fn kind(&self) -> Manager {
+    fn id(&self) -> &'static str {
         match self.kind {
-            NodeKind::Npm => Manager::Npm,
-            NodeKind::Bun => Manager::Bun,
+            NodeKind::Npm => "com.npmjs.npm",
+            NodeKind::Bun => "sh.bun",
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self.kind {
+            NodeKind::Npm => "npm",
+            NodeKind::Bun => "Bun",
         }
     }
 
@@ -86,7 +90,7 @@ impl ManagerBackend for NodeManager {
         let modules = self.modules();
         let relative = canonical.strip_prefix(modules).ok()?;
         let package = package_from_relative(relative);
-        let meta = metadata.get(self.kind(), binary);
+        let meta = metadata.get(self.id(), binary);
         Some(Classified::from_meta(meta, package))
     }
 }

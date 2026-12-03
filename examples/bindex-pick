@@ -1,0 +1,123 @@
+#!/bin/sh
+# bindex-pick: a complete fzf integration for bindex.
+#
+# The script serves the cached index immediately, refreshes it in the
+# background when it is stale, and prints only the selected binary.
+#
+# Environment:
+#   BINDEX              bindex executable (default: bindex)
+#   BINDEX_PICK_TTL     freshness window in seconds (default: 300)
+#   BINDEX_CACHE_DIR    forwarded to bindex
+
+set -u
+
+BP_BINDEX=${BINDEX:-bindex}
+BP_TTL=${BINDEX_PICK_TTL:-300}
+BP_TAB=$(printf '\t')
+BP_CACHE_DIR=
+BP_INDEX_FILE=
+BP_REFRESH=0
+
+case $BP_TTL in
+    '' | *[!0-9]*) BP_TTL=300 ;;
+esac
+
+bp_die() {
+    printf 'bindex-pick: %s\n' "$*" >&2
+    exit 1
+}
+
+bp_check_commands() {
+    command -v "$BP_BINDEX" >/dev/null 2>&1 ||
+        bp_die "$BP_BINDEX not found"
+    command -v fzf >/dev/null 2>&1 ||
+        bp_die "fzf not found"
+}
+
+bp_load_paths() {
+    config=$("$BP_BINDEX" config 2>/dev/null) ||
+        bp_die "cannot read bindex config"
+
+    BP_CACHE_DIR=$(printf '%s\n' "$config" | sed -n 's/^cache: //p')
+    [ -n "$BP_CACHE_DIR" ] || bp_die "cannot find cache directory"
+
+    mkdir -p "$BP_CACHE_DIR" || bp_die "cannot create cache directory"
+    BP_INDEX_FILE=$BP_CACHE_DIR/index.json
+}
+
+bp_file_mtime() {
+    if stat -c %Y "$1" >/dev/null 2>&1; then
+        stat -c %Y "$1"
+    else
+        stat -f %m "$1"
+    fi
+}
+
+bp_index_is_stale() {
+    modified=$(bp_file_mtime "$BP_INDEX_FILE") || return 1
+    now=$(date +%s)
+    [ $((now - modified)) -ge "$BP_TTL" ]
+}
+
+bp_ensure_index() {
+    if [ ! -f "$BP_INDEX_FILE" ]; then
+        "$BP_BINDEX" update --no-probe || bp_die "initial index build failed"
+        BP_REFRESH=1
+        return
+    fi
+
+    # An old schema or corrupt cache is rebuilt before it reaches fzf.
+    if ! "$BP_BINDEX" list >/dev/null 2>&1; then
+        "$BP_BINDEX" update --no-probe || bp_die "index rebuild failed"
+        BP_REFRESH=1
+        return
+    fi
+
+    if bp_index_is_stale; then
+        BP_REFRESH=1
+    fi
+}
+
+bp_refresh_in_background() {
+    [ "$BP_REFRESH" -eq 1 ] || return 0
+
+    bp_lock=$BP_CACHE_DIR/.update.lock
+    if [ -d "$bp_lock" ]; then
+        if find "$bp_lock" -prune -mmin +10 2>/dev/null | grep -q .; then
+            rmdir "$bp_lock" 2>/dev/null || return 0
+        else
+            return 0
+        fi
+    fi
+
+    if mkdir "$bp_lock" 2>/dev/null; then
+        (
+            trap 'rmdir "$bp_lock" 2>/dev/null' 0 1 2 15
+            nohup "$BP_BINDEX" update >"$BP_CACHE_DIR/update.log" 2>&1
+        ) &
+    fi
+}
+
+bp_pick() {
+    selection=$(
+        "$BP_BINDEX" list |
+            fzf --delimiter="$BP_TAB" \
+                --with-nth=1,2,3,5 \
+                --header="binary${BP_TAB}package${BP_TAB}manager${BP_TAB}description" \
+                --prompt="binary> "
+    )
+    status=$?
+    [ "$status" -eq 0 ] || exit "$status"
+
+    printf '%s\n' "$selection" | cut -f1
+}
+
+main() {
+    bp_check_commands
+    bp_load_paths
+    bp_ensure_index
+    bp_refresh_in_background
+    bp_pick
+}
+
+main "$@"

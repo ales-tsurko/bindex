@@ -3,14 +3,13 @@
 use std::{collections::BTreeMap, fs, io::ErrorKind, path::Path};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tempfile::NamedTempFile;
 
-use crate::{
-    error::{Error, Result},
-    index::Entry,
-};
+use crate::error::{Error, Result};
+use super::entry::Entry;
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 /// Serialized index and reusable `--help` results.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,14 +45,18 @@ impl Cache {
             Err(error) => return Err(error.into()),
         };
 
-        let cache: Self = serde_json::from_slice(&data).map_err(|source| Error::Cache {
+        let value: Value = serde_json::from_slice(&data).map_err(|source| Error::Cache {
             path: path.to_path_buf(),
             source,
         })?;
-
-        if cache.version != CACHE_VERSION {
+        if value.get("version").and_then(Value::as_u64) != Some(u64::from(CACHE_VERSION)) {
             return Ok(None);
         }
+
+        let cache: Self = serde_json::from_value(value).map_err(|source| Error::Cache {
+            path: path.to_path_buf(),
+            source,
+        })?;
         Ok(Some(cache))
     }
 
@@ -84,14 +87,14 @@ mod tests {
         path::{Path, PathBuf},
     };
 
-    use super::{Cache, HelpRecord, path_key};
-    use crate::{index::Entry, managers::Manager};
+    use super::{super::entry::Entry, Cache, HelpRecord, path_key};
+    use crate::managers::ManagerMetadata;
 
     fn entry() -> Entry {
         Entry {
             binary: String::from("tool"),
             package: Some(String::from("pkg")),
-            manager: Manager::Brew,
+            manager: ManagerMetadata::new("sh.brew", "Homebrew"),
             version: Some(String::from("1.0")),
             description: Some(String::from("Does a thing")),
             path: PathBuf::from("/bin/tool"),
@@ -118,6 +121,14 @@ mod tests {
 
         assert_eq!(loaded.entries, cache.entries);
         assert_eq!(loaded.help, cache.help);
+    }
+
+    #[test]
+    fn ignores_an_older_schema() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("index.json");
+        std::fs::write(&path, r#"{"version":1,"entries":[],"help":{}}"#).expect("cache");
+        assert!(Cache::load(&path).expect("load").is_none());
     }
 
     #[test]
