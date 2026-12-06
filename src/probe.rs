@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
+use crate::report::Stage;
+
 /// File identity used to reuse cached help output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Fingerprint {
@@ -38,6 +40,7 @@ pub(crate) fn probe_requests(
     requests: &[(PathBuf, Fingerprint)],
     timeout: Duration,
     jobs: usize,
+    stage: Option<&dyn Stage>,
 ) -> BTreeMap<PathBuf, Option<String>> {
     if requests.is_empty() {
         return BTreeMap::new();
@@ -52,7 +55,13 @@ pub(crate) fn probe_requests(
                 scope.spawn(move || {
                     chunk
                         .iter()
-                        .map(|(path, _)| (path.clone(), probe_one(path, timeout)))
+                        .map(|(path, _)| {
+                            let result = (path.clone(), probe_one(path, timeout));
+                            if let Some(stage) = stage {
+                                stage.advance();
+                            }
+                            result
+                        })
                         .collect::<Vec<_>>()
                 })
             })
@@ -156,6 +165,9 @@ fn first_usable_line(output: &str) -> Option<String> {
             }
             continue;
         }
+        if lower.starts_with('-') || lower.starts_with('[') || lower.starts_with("fatal:") {
+            continue;
+        }
 
         return Some(truncate(line));
     }
@@ -234,7 +246,7 @@ fn strip_ansi(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{fingerprint, first_usable_line};
+    use super::{fingerprint, first_usable_line, probe_requests};
 
     #[test]
     fn strips_ansi_and_keeps_usage_as_fallback() {
@@ -275,19 +287,65 @@ mod tests {
         assert!(print.size < u64::MAX);
     }
 
+    #[test]
+    fn returns_no_results_for_no_requests() {
+        let results = probe_requests(&[], std::time::Duration::from_secs(1), 2, None);
+        assert!(results.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probes_requests_in_parallel() {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+
+        use crate::report::Stage;
+
+        #[derive(Default)]
+        struct Count(AtomicUsize);
+
+        impl Stage for Count {
+            fn advance(&self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        crate::test_support::write_script(&first, "#!/bin/sh\nprintf 'First tool\\n'\n");
+        crate::test_support::write_script(&second, "#!/bin/sh\nprintf 'Second tool\\n'\n");
+
+        let requests = vec![
+            (first.clone(), fingerprint(&first).expect("fingerprint")),
+            (second.clone(), fingerprint(&second).expect("fingerprint")),
+        ];
+        let stage = Count::default();
+        let descriptions = probe_requests(&requests, Duration::from_secs(1), 2, Some(&stage));
+
+        assert_eq!(
+            descriptions.get(&first).cloned().flatten().as_deref(),
+            Some("First tool")
+        );
+        assert_eq!(
+            descriptions.get(&second).cloned().flatten().as_deref(),
+            Some("Second tool")
+        );
+        assert_eq!(stage.0.load(Ordering::Relaxed), 2);
+    }
+
     #[cfg(unix)]
     #[test]
     fn probes_a_helpful_script() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
 
         let directory = tempfile::tempdir().expect("temp dir");
         let script = directory.path().join("tool");
-        std::fs::write(&script, "#!/bin/sh\nprintf 'A useful tool\\n'\n").expect("script");
-        let mut permissions = std::fs::metadata(&script).expect("metadata").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&script, permissions).expect("permissions");
+        crate::test_support::write_script(&script, "#!/bin/sh\nprintf 'A useful tool\\n'\n");
 
-        let description = super::probe_one(&script, std::time::Duration::from_secs(1));
+        let description = super::probe_one(&script, Duration::from_secs(1));
         assert_eq!(description.as_deref(), Some("A useful tool"));
     }
 }

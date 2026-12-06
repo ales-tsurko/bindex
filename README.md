@@ -36,8 +36,9 @@ descriptions. Later runs reuse cached help output.
 ## Usage
 
 ```sh
-bindex update           # rebuild the index
+bindex update           # rebuild the index, with progress on stderr
 bindex update --no-probe
+bindex update --quiet   # no progress or logs
 bindex list             # print the index as TSV
 bindex config           # show the effective configuration
 ```
@@ -49,7 +50,8 @@ binary  package  manager  version  description  path
 ```
 
 The index is written as JSON to the cache directory. `bindex config` prints the
-exact path.
+exact path. `update` draws progress and a per-manager summary on stderr;
+`--quiet` suppresses both, and non-TTY runs fall back to plain log lines.
 
 
 
@@ -89,7 +91,7 @@ Environment variables override the file:
 | --- | --- |
 | `BINDEX_CACHE_DIR` | cache directory |
 | `BINDEX_PROBE_TIMEOUT_MS` | per-binary help timeout |
-| `BINDEX_JOBS` | parallel probe workers |
+| `BINDEX_JOBS` | parallel worker count for metadata, scan, and probes |
 
 
 

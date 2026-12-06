@@ -7,6 +7,7 @@ mod uv;
 
 use std::path::{Path, PathBuf};
 
+use crate::report::Reporter;
 use super::abstractions::{Classified, Environment, ManagerBackend, ManagerMetadata, Metadata};
 
 /// Manually composed backend registry.
@@ -34,8 +35,8 @@ impl Managers {
     }
 
     /// Load every backend's metadata.
-    pub(crate) fn metadata(&self, environment: &Environment) -> Metadata {
-        Metadata::load(environment, &self.backends)
+    pub(crate) fn metadata(&self, environment: &Environment, reporter: &dyn Reporter) -> Metadata {
+        Metadata::load(environment, &self.backends, reporter)
     }
 
     /// Collect executable directories from every backend.
@@ -89,34 +90,21 @@ mod tests {
     use std::path::Path;
 
     use super::{Managers, package_from_relative};
-    use crate::managers::abstractions::{Environment, ManagerMetadata};
-
-    fn environment(root: &Path) -> Environment {
-        Environment {
-            home: root.to_path_buf(),
-            path_dirs: Vec::new(),
-            brew_prefix: None,
-            brew_cellar: None,
-            cargo_home: root.join("cargo"),
-            npm_prefix: None,
-            bun_install: root.join("bun"),
-            uv_tool_dir: root.join("uv"),
-        }
-    }
+    use crate::managers::abstractions::{ManagerMetadata, test_environment};
 
     #[test]
     fn loads_empty_metadata_without_managers() {
         let directory = tempfile::tempdir().expect("temp dir");
-        let environment = environment(directory.path());
+        let environment = test_environment(directory.path());
         let managers = Managers::discover(&environment);
-        let metadata = managers.metadata(&environment);
+        let metadata = managers.metadata(&environment, &());
         assert!(metadata.is_empty());
     }
 
     #[test]
     fn lists_manager_bin_directories() {
         let directory = tempfile::tempdir().expect("temp dir");
-        let mut environment = environment(directory.path());
+        let mut environment = test_environment(directory.path());
         environment.brew_prefix = Some(directory.path().join("brew"));
         environment.npm_prefix = Some(directory.path().join("npm"));
         let directories = Managers::discover(&environment).bin_dirs(&environment);

@@ -5,13 +5,16 @@ use std::{
     env, fmt,
     path::{Path, PathBuf},
     process::Command,
+    time::Instant,
 };
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{Error, Result},
     fsutil::canonicalize,
+    report::Reporter,
 };
 
 /// Stable identity and display name for a manager backend.
@@ -42,12 +45,21 @@ pub(crate) struct PackageMeta {
     pub(crate) description: Option<String>,
 }
 
+/// Where an entry's binary description came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DescriptionSource {
+    Package,
+    Help,
+    Empty,
+}
+
 /// Ownership and facts supplied by a manager backend.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Classified {
     pub(crate) package: Option<String>,
     pub(crate) version: Option<String>,
-    pub(crate) description: Option<String>,
+    pub(crate) package_description: Option<String>,
 }
 
 impl Classified {
@@ -55,7 +67,7 @@ impl Classified {
         Self {
             package: meta.map(|meta| meta.package.clone()).or(fallback),
             version: meta.and_then(|meta| meta.version.clone()),
-            description: meta
+            package_description: meta
                 .and_then(|meta| meta.description.as_deref())
                 .and_then(sanitize_field),
         }
@@ -63,7 +75,7 @@ impl Classified {
 }
 
 /// Interface implemented by each package manager.
-pub(crate) trait ManagerBackend: fmt::Debug {
+pub(crate) trait ManagerBackend: fmt::Debug + Send + Sync {
     fn id(&self) -> &'static str;
     fn name(&self) -> &'static str;
     fn manager(&self) -> ManagerMetadata {
@@ -87,17 +99,33 @@ pub(crate) struct Metadata {
 }
 
 impl Metadata {
-    pub(crate) fn load(environment: &Environment, backends: &[Box<dyn ManagerBackend>]) -> Self {
+    pub(crate) fn load(
+        environment: &Environment,
+        backends: &[Box<dyn ManagerBackend>],
+        reporter: &dyn Reporter,
+    ) -> Self {
         let mut metadata = Self::default();
 
-        for backend in backends {
-            match backend.load(environment) {
+        let results = backends
+            .par_iter()
+            .map(|backend| {
+                let manager = backend.manager();
+                reporter.manager_started(&manager);
+                let started = Instant::now();
+                let result = backend.load(environment);
+                let elapsed = started.elapsed();
+                let records = result.as_ref().map_or(0, BTreeMap::len);
+                reporter.manager_finished(&manager, records, elapsed);
+                (manager, result)
+            })
+            .collect::<Vec<_>>();
+
+        for (manager, result) in results {
+            match result {
                 Ok(records) => {
-                    metadata
-                        .by_manager
-                        .insert(String::from(backend.id()), records);
+                    metadata.by_manager.insert(manager.id, records);
                 }
-                Err(error) => warn(backend.name(), &error),
+                Err(error) => warn(&manager.name, &error),
             }
         }
 
@@ -211,24 +239,26 @@ fn command_stdout(program: &str, arguments: &[&str]) -> Option<String> {
     }
 }
 
+/// Build one minimal environment for tests.
+#[cfg(test)]
+pub(crate) fn test_environment(root: &Path) -> Environment {
+    Environment {
+        home: root.to_path_buf(),
+        path_dirs: Vec::new(),
+        brew_prefix: None,
+        brew_cellar: None,
+        cargo_home: root.join("cargo"),
+        npm_prefix: None,
+        bun_install: root.join("bun"),
+        uv_tool_dir: root.join("uv"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use super::{Classified, Environment, ManagerMetadata, Metadata, PackageMeta, sanitize_field};
-
-    fn environment(root: &Path) -> Environment {
-        Environment {
-            home: root.to_path_buf(),
-            path_dirs: Vec::new(),
-            brew_prefix: None,
-            brew_cellar: None,
-            cargo_home: root.join("cargo"),
-            npm_prefix: None,
-            bun_install: root.join("bun"),
-            uv_tool_dir: root.join("uv"),
-        }
-    }
+    use super::{
+        Classified, ManagerMetadata, Metadata, PackageMeta, sanitize_field, test_environment,
+    };
 
     #[test]
     fn sanitizes_package_text() {
@@ -262,7 +292,10 @@ mod tests {
         let classified = Classified::from_meta(Some(&meta), None);
         assert_eq!(classified.package.as_deref(), Some("package"));
         assert_eq!(classified.version.as_deref(), Some("1.0"));
-        assert_eq!(classified.description.as_deref(), Some("useful tool"));
+        assert_eq!(
+            classified.package_description.as_deref(),
+            Some("useful tool")
+        );
     }
 
     #[test]
@@ -275,7 +308,7 @@ mod tests {
     #[test]
     fn environment_has_expected_paths() {
         let directory = tempfile::tempdir().expect("temp dir");
-        let environment = environment(directory.path());
+        let environment = test_environment(directory.path());
         assert_eq!(environment.cargo_home, directory.path().join("cargo"));
         assert!(environment.path_dirs.is_empty());
     }

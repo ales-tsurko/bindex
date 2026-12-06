@@ -9,7 +9,7 @@ use tempfile::NamedTempFile;
 use crate::error::{Error, Result};
 use super::entry::Entry;
 
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 /// Serialized index and reusable `--help` results.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,24 +82,9 @@ pub(crate) fn path_key(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::BTreeMap,
-        path::{Path, PathBuf},
-    };
+    use std::{collections::BTreeMap, path::Path};
 
     use super::{super::entry::Entry, Cache, HelpRecord, path_key};
-    use crate::managers::ManagerMetadata;
-
-    fn entry() -> Entry {
-        Entry {
-            binary: String::from("tool"),
-            package: Some(String::from("pkg")),
-            manager: ManagerMetadata::new("sh.brew", "Homebrew"),
-            version: Some(String::from("1.0")),
-            description: Some(String::from("Does a thing")),
-            path: PathBuf::from("/bin/tool"),
-        }
-    }
 
     #[test]
     fn round_trips() {
@@ -114,7 +99,7 @@ mod tests {
                 description: Some(String::from("help")),
             },
         );
-        let cache = Cache::new(vec![entry()], help);
+        let cache = Cache::new(vec![Entry::fixture("Does a thing")], help);
 
         cache.save(&path).expect("save");
         let loaded = Cache::load(&path).expect("load").expect("cache");

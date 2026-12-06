@@ -1,5 +1,7 @@
 //! Command-line interface.
 
+mod progress;
+
 use std::{
     io::{self, Write},
     path::PathBuf,
@@ -8,10 +10,12 @@ use std::{
 
 use clap::{Args, Parser, Subcommand};
 
+use self::progress::Progress;
 use crate::{
     config::Config,
     error::{Error, Result},
     index::{Cache, Entry, IndexBuilder},
+    report::Reporter,
 };
 
 #[derive(Debug, Parser)]
@@ -25,6 +29,10 @@ struct Cli {
     /// Override the cache directory.
     #[arg(long, global = true, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
+
+    /// Suppress indexing progress and logs.
+    #[arg(short, long, global = true)]
+    quiet: bool,
 
     #[command(subcommand)]
     command: Command,
@@ -60,15 +68,16 @@ fn run_with(cli: Cli, mut config: Config) -> Result<()> {
     }
 
     match cli.command {
-        Command::Update(arguments) => update(&config, arguments.no_probe),
+        Command::Update(arguments) => update(&config, arguments.no_probe, cli.quiet),
         Command::List => list_entries(&config),
         Command::Config => print_config(&config),
     }
 }
 
-fn update(config: &Config, no_probe: bool) -> Result<()> {
+fn update(config: &Config, no_probe: bool, quiet: bool) -> Result<()> {
     let started = Instant::now();
-    let cache = IndexBuilder::build(config, no_probe)?;
+    let progress = Progress::new(quiet);
+    let cache = IndexBuilder::build(config, no_probe, &progress)?;
     cache.save(&config.cache_file())?;
 
     let described = cache
@@ -76,13 +85,28 @@ fn update(config: &Config, no_probe: bool) -> Result<()> {
         .iter()
         .filter(|entry| entry.description.is_some())
         .count();
-    eprintln!(
+    progress.info(&format!(
         "indexed {} binaries ({} with descriptions) in {:.1}s",
         cache.entries.len(),
         described,
         started.elapsed().as_secs_f64()
-    );
+    ));
+    progress.summary(&manager_counts(&cache.entries), cache.entries.len());
     Ok(())
+}
+
+fn manager_counts(entries: &[Entry]) -> Vec<(String, usize)> {
+    let mut counts = std::collections::BTreeMap::<String, (String, usize)>::new();
+    for entry in entries {
+        let item = counts
+            .entry(entry.manager.id.clone())
+            .or_insert_with(|| (entry.manager.name.clone(), 0));
+        item.1 += 1;
+    }
+
+    let mut summary = counts.into_values().collect::<Vec<_>>();
+    summary.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    summary
 }
 
 fn list_entries(config: &Config) -> Result<()> {
@@ -125,32 +149,23 @@ fn load_cache(config: &Config) -> Result<Cache> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::{Cli, Command, run_with};
     use crate::{
         config::Config,
         index::{Cache, Entry},
-        managers::ManagerMetadata,
     };
 
     fn cli(command: Command) -> Cli {
         Cli {
             cache_dir: None,
+            quiet: true,
             command,
         }
     }
 
     fn config_with_cache(directory: &std::path::Path) -> Config {
         let config = Config::for_test(directory.join("cache"));
-        let entry = Entry {
-            binary: String::from("tool"),
-            package: Some(String::from("pkg")),
-            manager: ManagerMetadata::new("sh.brew", "Homebrew"),
-            version: Some(String::from("1.0")),
-            description: Some(String::from("A useful tool")),
-            path: PathBuf::from("/bin/tool"),
-        };
+        let entry = Entry::fixture("A useful tool");
         Cache::new(vec![entry], std::collections::BTreeMap::new())
             .save(&config.cache_file())
             .expect("cache");
