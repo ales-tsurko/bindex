@@ -154,7 +154,11 @@ fn collect_package_files(directory: &Path, depth: usize, files: &mut Vec<PathBuf
 
 fn read_package(path: &Path) -> Option<(String, PackageMeta, Vec<String>)> {
     let text = fs::read_to_string(path).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
+    parse_package(&text)
+}
+
+fn parse_package(text: &str) -> Option<(String, PackageMeta, Vec<String>)> {
+    let value: Value = serde_json::from_str(text).ok()?;
     let package = value.get("name")?.as_str()?.to_owned();
     let version = value
         .get("version")
@@ -165,6 +169,7 @@ fn read_package(path: &Path) -> Option<(String, PackageMeta, Vec<String>)> {
         .and_then(Value::as_str)
         .and_then(sanitize_field);
 
+    // A string `bin` names the package binary; an object lists every binary.
     let bins = match value.get("bin") {
         Some(Value::String(_)) => package
             .rsplit('/')
@@ -191,7 +196,9 @@ fn read_package(path: &Path) -> Option<(String, PackageMeta, Vec<String>)> {
 mod tests {
     use std::fs;
 
-    use super::load;
+    use proptest::prelude::*;
+
+    use super::{load, parse_package};
 
     #[test]
     fn reads_scoped_package_bins() {
@@ -219,5 +226,52 @@ mod tests {
         assert_eq!(tool.package, "@scope/tool");
         assert_eq!(tool.version.as_deref(), Some("1.2.3"));
         assert_eq!(tool.description.as_deref(), Some("A useful tool"));
+    }
+
+    proptest! {
+        #[test]
+        fn maps_object_bins_to_the_package(
+            scope in "[a-z][a-z0-9-]{0,10}",
+            name in "[a-z][a-z0-9-]{0,10}",
+            version in "[0-9]+\\.[0-9]+\\.[0-9]+",
+            bins in prop::collection::btree_map(
+                "[a-z][a-z0-9-]{0,10}",
+                "[a-z/.-]{0,20}",
+                1..4,
+            ),
+        ) {
+            let package = format!("@{scope}/{name}");
+            let json = serde_json::json!({
+                "name": package.clone(),
+                "version": version.clone(),
+                "bin": bins.clone(),
+            })
+            .to_string();
+
+            let (parsed, meta, parsed_bins) = parse_package(&json).expect("package");
+            prop_assert_eq!(parsed, package);
+            prop_assert_eq!(meta.version.as_deref(), Some(version.as_str()));
+            prop_assert_eq!(parsed_bins.len(), bins.len());
+            for binary in bins.keys() {
+                prop_assert!(parsed_bins.contains(binary));
+            }
+        }
+
+        #[test]
+        fn maps_a_string_bin_to_the_package_name(name in "[a-z][a-z0-9-]{0,20}") {
+            let json = serde_json::json!({
+                "name": name.clone(),
+                "bin": "bin/tool",
+            })
+            .to_string();
+
+            let (_, _, bins) = parse_package(&json).expect("package");
+            prop_assert_eq!(bins, vec![name]);
+        }
+
+        #[test]
+        fn arbitrary_package_json_never_panics(text in any::<String>()) {
+            let _parsed = parse_package(&text);
+        }
     }
 }

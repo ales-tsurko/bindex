@@ -49,6 +49,7 @@ impl Cache {
             path: path.to_path_buf(),
             source,
         })?;
+        // Reject other schemas before deserializing entries that may not match.
         if value.get("version").and_then(Value::as_u64) != Some(u64::from(CACHE_VERSION)) {
             return Ok(None);
         }

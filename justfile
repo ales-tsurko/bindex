@@ -76,7 +76,7 @@ fmt:
     rumdl fmt .
 
 # Check duplicates, unused dependencies, and coverage/CRAP.
-code-health: _duplicates _unused-deps _coverage _crap
+code-health: _duplicates _unused-deps _coverage _crap _kani _loom
 
 _ci: check test lint
 
@@ -109,3 +109,10 @@ _coverage:
 _crap:
     cargo crap --workspace --lcov {{quote(coverage-lcov)}} {{crap-excludes}} --format markdown --output {{quote(crap-report)}}
     cargo crap --workspace --lcov {{quote(coverage-lcov)}} {{crap-excludes}} --summary --fail-above
+
+_kani:
+    cargo kani --harness first_by_key_keeps_the_first_value
+
+_loom:
+    RUSTFLAGS="--cfg loom" cargo test --lib --release loom_tests
+

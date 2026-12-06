@@ -202,6 +202,10 @@ fn dist_infos(tool_dir: &Path) -> Vec<PathBuf> {
 
 fn read_metadata(path: &Path) -> Option<(Option<String>, Option<String>, Option<String>)> {
     let text = fs::read_to_string(path).ok()?;
+    Some(parse_metadata(&text))
+}
+
+fn parse_metadata(text: &str) -> (Option<String>, Option<String>, Option<String>) {
     let mut name = None;
     let mut version = None;
     let mut summary = None;
@@ -216,7 +220,7 @@ fn read_metadata(path: &Path) -> Option<(Option<String>, Option<String>, Option<
         }
     }
 
-    Some((name, version, summary))
+    (name, version, summary)
 }
 
 fn normalize(value: &str) -> String {
@@ -227,7 +231,9 @@ fn normalize(value: &str) -> String {
 mod tests {
     use std::fs;
 
-    use super::load;
+    use proptest::prelude::*;
+
+    use super::{load, parse_metadata};
 
     #[cfg(unix)]
     #[test]
@@ -265,5 +271,25 @@ mod tests {
         assert_eq!(entry.package, "nano-pdf");
         assert_eq!(entry.version.as_deref(), Some("0.2.1"));
         assert_eq!(entry.description.as_deref(), Some("Edit PDF slides"));
+    }
+
+    proptest! {
+        #[test]
+        fn reads_metadata_headers(
+            name in "[A-Za-z][A-Za-z0-9 ._-]{0,20}",
+            version in "[0-9]+\\.[0-9]+\\.[0-9]+",
+            summary in "[^\\n\\r]{0,60}",
+        ) {
+            let text = format!("Name: {name}\nVersion: {version}\nSummary: {summary}\n");
+            let (parsed_name, parsed_version, parsed_summary) = parse_metadata(&text);
+            prop_assert_eq!(parsed_name.as_deref(), Some(name.trim()));
+            prop_assert_eq!(parsed_version.as_deref(), Some(version.as_str()));
+            prop_assert_eq!(parsed_summary.as_deref(), Some(summary.trim()));
+        }
+
+        #[test]
+        fn arbitrary_metadata_never_panics(text in any::<String>()) {
+            let _parsed = parse_metadata(&text);
+        }
     }
 }

@@ -3,10 +3,13 @@
 use std::{
     collections::BTreeMap,
     io::{self, IsTerminal},
-    sync::{Mutex, MutexGuard},
     time::Duration,
 };
+#[cfg(not(all(test, loom)))]
+use std::sync::{Mutex, MutexGuard};
 
+#[cfg(all(test, loom))]
+use loom::sync::{Mutex, MutexGuard};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 use crate::{
@@ -14,12 +17,42 @@ use crate::{
     report::{Reporter, Stage},
 };
 
+/// Manager bars keyed by id.
+///
+/// The lock is isolated here so loom can model concurrent start/finish events.
+struct ManagerBars<T> {
+    bars: Mutex<BTreeMap<String, T>>,
+}
+
+impl<T> ManagerBars<T> {
+    fn new() -> Self {
+        Self {
+            bars: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn insert(&self, manager: String, bar: T) {
+        self.lock().insert(manager, bar);
+    }
+
+    fn remove(&self, manager: &str) -> Option<T> {
+        self.lock().remove(manager)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, T>> {
+        match self.bars.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
 /// Progress renderer shared by indexing stages and worker threads.
 pub(crate) struct Progress {
     quiet: bool,
     bars: bool,
     multi: MultiProgress,
-    managers: Mutex<BTreeMap<String, ProgressBar>>,
+    managers: ManagerBars<ProgressBar>,
 }
 
 impl Progress {
@@ -44,7 +77,7 @@ impl Progress {
             quiet,
             bars,
             multi: MultiProgress::with_draw_target(target),
-            managers: Mutex::new(BTreeMap::new()),
+            managers: ManagerBars::new(),
         }
     }
 
@@ -71,13 +104,6 @@ impl Progress {
                 *count as f64 / total as f64 * 100.0
             };
             self.info(&format!("  {name:<12} {count:>6}  {percent:>5.1}%"));
-        }
-    }
-
-    fn lock_managers(&self) -> MutexGuard<'_, BTreeMap<String, ProgressBar>> {
-        match self.managers.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
         }
     }
 }
@@ -122,12 +148,12 @@ impl Reporter for Progress {
         bar.set_message(format!("{}: loading metadata", manager.name));
         bar.enable_steady_tick(Duration::from_millis(100));
         self.multi.add(bar.clone());
-        self.lock_managers().insert(manager.id.clone(), bar);
+        self.managers.insert(manager.id.clone(), bar);
     }
 
     fn manager_finished(&self, manager: &ManagerMetadata, records: usize, elapsed: Duration) {
         if self.bars
-            && let Some(bar) = self.lock_managers().remove(&manager.id)
+            && let Some(bar) = self.managers.remove(&manager.id)
         {
             bar.finish_and_clear();
             self.multi.remove(&bar);
@@ -268,5 +294,39 @@ mod tests {
         assert!(text.contains("1/2"));
         assert!(text.contains("found 2 executable paths"));
         assert!(text.contains("managers:"));
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use loom::{sync::Arc, thread};
+
+    use super::ManagerBars;
+
+    #[test]
+    fn concurrent_managers_keep_their_own_bar() {
+        loom::model(|| {
+            let bars = Arc::new(ManagerBars::new());
+
+            let first = {
+                let bars = Arc::clone(&bars);
+                thread::spawn(move || {
+                    bars.insert(String::from("first"), 1u8);
+                    bars.remove("first")
+                })
+            };
+            let second = {
+                let bars = Arc::clone(&bars);
+                thread::spawn(move || {
+                    bars.insert(String::from("second"), 2u8);
+                    bars.remove("second")
+                })
+            };
+
+            assert_eq!(first.join().expect("first thread"), Some(1));
+            assert_eq!(second.join().expect("second thread"), Some(2));
+            assert!(bars.remove("first").is_none());
+            assert!(bars.remove("second").is_none());
+        });
     }
 }

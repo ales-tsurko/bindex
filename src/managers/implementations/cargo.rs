@@ -102,6 +102,8 @@ fn parse(text: &str) -> Result<BTreeMap<String, PackageMeta>> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::parse;
 
     #[test]
@@ -131,5 +133,31 @@ mod tests {
         let entry = metadata.get("cargo-binstall").expect("bin");
         assert_eq!(entry.package, "cargo-binstall");
         assert_eq!(entry.version.as_deref(), Some("1.26.0"));
+    }
+
+    proptest! {
+        #[test]
+        fn maps_each_bin_to_its_crate(
+            package in "[a-z][a-z0-9-]{0,20}",
+            version in "[0-9]+\\.[0-9]+\\.[0-9]+",
+            bins in prop::collection::vec("[a-z][a-z0-9-]{0,20}", 1..5),
+        ) {
+            let key = format!("{package} {version} (registry+https://example.invalid/index)");
+            let mut installs = serde_json::Map::new();
+            installs.insert(key, serde_json::json!({ "bins": bins.clone() }));
+            let json = serde_json::json!({ "installs": installs }).to_string();
+
+            let metadata = parse(&json).expect("valid cargo metadata");
+            for binary in bins {
+                let entry = metadata.get(&binary).expect("bin");
+                prop_assert_eq!(&entry.package, &package);
+                prop_assert_eq!(entry.version.as_deref(), Some(version.as_str()));
+            }
+        }
+
+        #[test]
+        fn arbitrary_cargo_json_never_panics(text in any::<String>()) {
+            let _parsed = parse(&text);
+        }
     }
 }

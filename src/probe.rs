@@ -47,6 +47,7 @@ pub(crate) fn probe_requests(
     }
 
     let workers = jobs.max(1);
+    // One scoped thread per chunk keeps concurrency bounded by `jobs`.
     let chunk_size = requests.len().div_ceil(workers).max(1);
     thread::scope(|scope| {
         let handles = requests
@@ -75,6 +76,7 @@ pub(crate) fn probe_requests(
 }
 
 fn probe_one(path: &Path, timeout: Duration) -> Option<String> {
+    // Help output can go to either stream, so capture both in one temp file.
     let mut output = tempfile::tempfile().ok()?;
     let stdout = output.try_clone().ok()?;
     let stderr = output.try_clone().ok()?;
@@ -144,6 +146,7 @@ const MAX_DESCRIPTION_CHARS: usize = 300;
 
 fn first_usable_line(output: &str) -> Option<String> {
     let stripped = strip_ansi(output);
+    // Keep the first usage line only as a fallback when no description exists.
     let mut usage = None;
 
     for raw in stripped.lines() {
@@ -209,7 +212,14 @@ fn truncate(line: String) -> String {
 }
 
 fn collapse(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut collapsed = String::with_capacity(value.len());
+    for word in value.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    collapsed
 }
 
 fn strip_ansi(input: &str) -> String {
@@ -246,8 +256,9 @@ fn strip_ansi(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{fingerprint, first_usable_line, probe_requests};
+    use proptest::prelude::*;
 
+    use super::{fingerprint, first_usable_line, probe_requests};
     #[test]
     fn strips_ansi_and_keeps_usage_as_fallback() {
         assert_eq!(
@@ -347,5 +358,21 @@ mod tests {
 
         let description = super::probe_one(&script, Duration::from_secs(1));
         assert_eq!(description.as_deref(), Some("A useful tool"));
+    }
+
+    proptest! {
+        #[test]
+        fn first_usable_line_is_always_bounded(text in any::<String>()) {
+            if let Some(line) = first_usable_line(&text) {
+                prop_assert!(line.chars().count() <= super::MAX_DESCRIPTION_CHARS);
+            }
+        }
+
+        #[test]
+        fn first_usable_line_never_keeps_ansi_escapes(text in any::<String>()) {
+            if let Some(line) = first_usable_line(&text) {
+                prop_assert!(!line.contains('\x1b'));
+            }
+        }
     }
 }

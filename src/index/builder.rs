@@ -123,11 +123,8 @@ impl<'a> IndexBuilder<'a> {
             })
             .collect::<Vec<_>>();
 
-        let mut classified = BTreeMap::new();
-        for (binary, candidate) in candidates.into_iter().flatten() {
-            classified.entry(binary).or_insert(candidate);
-        }
-        classified
+        // Keep PATH order: the first candidate for a binary wins.
+        first_by_key(candidates.into_iter().flatten())
     }
 
     fn scan_directories(&self) -> Vec<PathBuf> {
@@ -233,6 +230,7 @@ impl<'a> IndexBuilder<'a> {
             };
             let key = path_key(&candidate.canonical);
 
+            // Reuse cached help only while size and mtime still match the binary.
             if let Some(record) = old_help.get(&key)
                 && record.size == print.size
                 && record.modified_ms == print.modified_ms
@@ -293,6 +291,15 @@ impl<'a> IndexBuilder<'a> {
             }
         }
     }
+}
+
+/// Merge keyed results while preserving the first value for duplicate keys.
+fn first_by_key<K: Ord, T>(items: impl IntoIterator<Item = (K, T)>) -> BTreeMap<K, T> {
+    let mut merged = BTreeMap::new();
+    for (key, value) in items {
+        merged.entry(key).or_insert(value);
+    }
+    merged
 }
 
 fn package_counts(candidates: &BTreeMap<String, Candidate>) -> BTreeMap<(String, String), usize> {
@@ -370,7 +377,9 @@ fn binary_name(path: &Path) -> Option<String> {
 mod tests {
     use std::{collections::BTreeMap, path::Path};
 
-    use super::{Candidate, IndexBuilder, executable_paths, needs_help, package_counts};
+    use super::{
+        Candidate, IndexBuilder, executable_paths, first_by_key, needs_help, package_counts,
+    };
     use crate::{
         config::Config,
         index::Entry,
@@ -470,6 +479,27 @@ mod tests {
             },
             path: std::path::PathBuf::from(format!("/bin/{binary}")),
         }
+    }
+
+    #[test]
+    fn keeps_the_first_candidate_for_a_binary() {
+        let first = Candidate {
+            entry: entry("tool", "first-package", Some("First")),
+            canonical: std::path::PathBuf::from("/first/bin/tool"),
+            needs_help: false,
+        };
+        let second = Candidate {
+            entry: entry("tool", "second-package", Some("Second")),
+            canonical: std::path::PathBuf::from("/second/bin/tool"),
+            needs_help: false,
+        };
+
+        let merged = first_by_key([
+            (String::from("tool"), first),
+            (String::from("tool"), second),
+        ]);
+        let candidate = merged.get("tool").expect("tool");
+        assert_eq!(candidate.entry.package.as_deref(), Some("first-package"));
     }
 
     #[test]
@@ -635,5 +665,31 @@ mod tests {
             Some("A useful tool")
         );
         assert_eq!(cache.entries[0].description_source, DescriptionSource::Help);
+    }
+}
+
+// Kani checks the merge step of `classify_paths`; filesystem and rayon stay
+// outside the verifier.
+#[cfg(kani)]
+mod kani {
+    use super::first_by_key;
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn first_by_key_keeps_the_first_value() {
+        let first_key: u8 = kani::any();
+        let second_key: u8 = kani::any();
+        let first_value: u8 = kani::any();
+        let second_value: u8 = kani::any();
+
+        let merged = first_by_key([(first_key, first_value), (second_key, second_value)]);
+
+        assert_eq!(merged[&first_key], first_value);
+        if first_key == second_key {
+            assert_eq!(merged.len(), 1);
+        } else {
+            assert_eq!(merged[&second_key], second_value);
+            assert_eq!(merged.len(), 2);
+        }
     }
 }

@@ -131,6 +131,8 @@ fn parse(text: &str) -> Result<BTreeMap<String, PackageMeta>> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::parse;
 
     #[test]
@@ -155,5 +157,39 @@ mod tests {
             formula.description.as_deref(),
             Some("Command-line fuzzy finder")
         );
+    }
+
+    proptest! {
+        #[test]
+        fn parses_any_valid_formula(
+            name in "[a-z][a-z0-9-]{0,20}",
+            description in any::<String>(),
+            version in "[0-9]+\\.[0-9]+\\.[0-9]+",
+        ) {
+            let expected_description =
+                description.split_whitespace().collect::<Vec<_>>().join(" ");
+            let json = serde_json::json!({
+                "formulae": [{
+                    "name": name.clone(),
+                    "desc": description,
+                    "versions": { "stable": version.clone() },
+                    "installed": []
+                }]
+            })
+            .to_string();
+
+            let metadata = parse(&json).expect("valid formula");
+            let formula = metadata.get(&name).expect("formula");
+            prop_assert_eq!(&formula.package, &name);
+            prop_assert_eq!(formula.version.as_deref(), Some(version.as_str()));
+            if let Some(actual) = &formula.description {
+                prop_assert_eq!(actual, &expected_description);
+            }
+        }
+
+        #[test]
+        fn arbitrary_brew_json_never_panics(text in any::<String>()) {
+            let _parsed = parse(&text);
+        }
     }
 }
