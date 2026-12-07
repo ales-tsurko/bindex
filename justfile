@@ -1,4 +1,3 @@
-# Windows uses Git Bash with the native MSVC Rust toolchain.
 set minimum-version := "1.59.0"
 set shell := ["bash", "-euo", "pipefail", "-c"]
 set default-list
@@ -11,7 +10,7 @@ crap-excludes := "--exclude '**/build.rs' --exclude '**/benches/**' --exclude '*
 similarity-args := env("SIMILARITY_ARGS", "src --threshold 0.92 --min-lines 12 --min-tokens 80 --fail-on-duplicates")
 # Share the same unversioned tool installation between local setup and CI.
 platform-tools := "cargo-nextest rumdl"
-quality-tools := "cargo-llvm-cov cargo-crap similarity-rs cargo-machete"
+quality-tools := "cargo-llvm-cov cargo-crap similarity-rs cargo-machete kani-verifier"
 
 # Show the available commands, also the default behavior.
 help:
@@ -25,6 +24,7 @@ _init-platform: _stable _rustfmt _platform-tools
 
 # Install the stable components and tools needed for code-health.
 _init-quality: _stable _platform-tools _quality-tools
+    cargo kani setup
 
 # Check all workspace features and targets.
 check:

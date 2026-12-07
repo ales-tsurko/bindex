@@ -2,14 +2,15 @@
 
 Build an index of the binaries installed on your machine.
 
-`bindex` reads package metadata from Homebrew, Cargo, npm, Bun, and uv, maps
-each executable to its package, and writes a JSON index. Packages without a
-description fall back to the first useful `--help` line.
+`bindex` reads package metadata from Homebrew, Cargo, npm, Bun, and uv, matches
+each executable to its package and man page, and reads Python distribution
+metadata for console scripts. It writes a JSON index.
 
 The index exists so tools and scripts can build command pickers that search more
 than a command name. A picker can match package, manager, version, and
-description too. `bindex` only builds and prints the index, which you can supply
-to `fzf` [for example](examples/bindex-pick) to implement a command picker.
+description too. `bindex` builds, prints, and interactively searches the index.
+You can also pipe the TSV view to `fzf` [for example](examples/bindex-pick) to
+implement a command picker, if you are not happy with `bindex search`
 
 ```text
 $ bindex list | head
@@ -27,31 +28,51 @@ cargo install --path . --locked
 bindex update
 ```
 
-The first `update` can be slow because it probes binaries without package
-descriptions. Later runs reuse cached help output.
+The first `update` can be slow because it probes binaries that package metadata
+and man pages do not describe. Later runs reuse cached help output.
 
 
 
 
-## Usage
+## Search
+
+`bindex search` opens an interactive fuzzy picker over the index. The list shows
+only the binary and its description; package, manager, version, and description
+still participate in matching and ranking. When the description is package-level
+rather than binary-specific, it is prefixed with the package name in dim text,
+for example `llvm: Next-gen compiler infrastructure`. Enter prints the selected
+binary to stdout, and Esc cancels. Pass an initial query to start with text
+already typed:
 
 ```sh
-bindex update           # rebuild the index, with progress on stderr
-bindex update --no-probe
-bindex update --quiet   # no progress or logs
-bindex list             # print the index as TSV
-bindex config           # show the effective configuration
+bindex search git
 ```
 
-`list` rows use these fields:
 
-```text
-binary  package  manager  version  description  path
+### Shell Integration
+
+A child process cannot type into its parent shell, so if you want integration
+that allows you to insert selection from the picker:
+
+```sh
+eval "$(bindex shell-init zsh)"   # add this to ~/.zshrc
 ```
 
-The index is written as JSON to the cache directory. `bindex config` prints the
-exact path. `update` draws progress and a per-manager summary on stderr;
-`--quiet` suppresses both, and non-TTY runs fall back to plain log lines.
+bash uses a key binding instead, because a normal function cannot edit the
+readline buffer:
+
+```sh
+eval "$(bindex shell-init bash)"   # add this to ~/.bashrc
+```
+
+Press Ctrl-X Ctrl-B at the prompt to open the picker and insert the selection.
+
+The picker renders on stderr, so command substitution captures only the selected
+binary:
+
+```sh
+command -v "$(bindex search)"
+```
 
 
 
@@ -93,21 +114,18 @@ Environment variables override the file:
 | `BINDEX_PROBE_TIMEOUT_MS` | per-binary help timeout |
 | `BINDEX_JOBS` | parallel worker count for metadata, scan, and probes |
 
+Descriptions you want to fix or add live in `overrides.toml` beside
+`config.toml`. `bindex config` prints the exact path.
 
+```toml
+[binaries]
+adb = "Android Debug Bridge"
 
+[packages]
+sevenzip = "7-Zip archive tools"
+```
 
-## Limitations
-
-- System directories (`/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`) and macOS `.app`
-  bundles are skipped. These are OS-owned binaries with no package metadata, and
-  probing them adds noise. User-writable paths such as `/usr/local/bin` and
-  `~/.local/bin` are indexed.
-- `--help` probes execute installed binaries. Use `--no-probe` when that is not
-  acceptable.
-- Cargo install metadata has no description, so Cargo tools usually rely on
-  `--help`.
-- The index is a snapshot. `bindex update` refreshes it. The example integration
-  refreshes it in the background.
+Binary overrides beat package overrides, and both beat every automatic source.
 
 
 
@@ -124,7 +142,7 @@ Run `just init` once, then `just help` to list recipes.
 | `just test [ARGS...]` | run tests with nextest |
 | `just lint` | check Clippy, formatting, Markdown, rustdoc, and the example |
 | `just fmt` | format Rust and Markdown |
-| `just code-health` | check duplicates, unused deps, and coverage/CRAP |
+| `just code-health` | check dupes, unused deps, coverage, CRAP, Kani, loom |
 
-Builds and Clippy use stable Rust. Formatting uses nightly rustfmt. Follow
+Builds and Clippy use stable Rust. Formatting uses nightly `rustfmt`. Follow
 [STYLE.md](STYLE.md) for code conventions.

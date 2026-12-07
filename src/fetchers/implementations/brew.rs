@@ -8,11 +8,55 @@ use std::{
 
 use serde::Deserialize;
 
-use super::first_component;
 use crate::{
-    error::{Error, Result},
-    managers::{Classified, Environment, ManagerBackend, Metadata, PackageMeta, sanitize_field},
+    fetchers::{Classified, Environment, Error, FetcherBase, PackageBackend, PackageFacts, Result},
+    helpers::{clean, first_component},
 };
+
+/// Homebrew backend.
+#[derive(Debug)]
+pub(crate) struct BrewManager;
+
+impl FetcherBase for BrewManager {
+    fn id(&self) -> &'static str {
+        "sh.brew"
+    }
+
+    fn name(&self) -> &'static str {
+        "Homebrew"
+    }
+
+    fn bin_dirs(&self, environment: &Environment) -> Vec<PathBuf> {
+        environment
+            .brew_prefix
+            .as_ref()
+            .map(|prefix| vec![prefix.join("bin")])
+            .unwrap_or_default()
+    }
+}
+
+impl PackageBackend for BrewManager {
+    // Keyed by formula name.
+    type Metadata = BTreeMap<String, PackageFacts>;
+
+    fn load(&self, _environment: &Environment) -> Result<BTreeMap<String, PackageFacts>> {
+        load()
+    }
+
+    fn classify(
+        &self,
+        environment: &Environment,
+        canonical: &Path,
+        _binary: &str,
+        metadata: &BTreeMap<String, PackageFacts>,
+    ) -> Option<Classified> {
+        let cellar = environment.brew_cellar.as_ref()?;
+        let relative = canonical.strip_prefix(cellar).ok()?;
+        let formula = first_component(relative)?;
+        let meta = metadata.get(&formula);
+        Some(Classified::from_facts(meta, Some(formula)))
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct BrewInfo {
@@ -43,48 +87,8 @@ struct Installed {
     version: Option<String>,
 }
 
-/// Homebrew backend.
-#[derive(Debug)]
-pub(crate) struct BrewManager;
-
-impl ManagerBackend for BrewManager {
-    fn id(&self) -> &'static str {
-        "sh.brew"
-    }
-
-    fn name(&self) -> &'static str {
-        "Homebrew"
-    }
-
-    fn bin_dirs(&self, environment: &Environment) -> Vec<PathBuf> {
-        environment
-            .brew_prefix
-            .as_ref()
-            .map(|prefix| vec![prefix.join("bin")])
-            .unwrap_or_default()
-    }
-
-    fn load(&self, _environment: &Environment) -> Result<BTreeMap<String, PackageMeta>> {
-        load()
-    }
-
-    fn classify(
-        &self,
-        environment: &Environment,
-        canonical: &Path,
-        _binary: &str,
-        metadata: &Metadata,
-    ) -> Option<Classified> {
-        let cellar = environment.brew_cellar.as_ref()?;
-        let relative = canonical.strip_prefix(cellar).ok()?;
-        let formula = first_component(relative)?;
-        let meta = metadata.get(self.id(), &formula);
-        Some(Classified::from_meta(meta, Some(formula)))
-    }
-}
-
 /// Load installed Homebrew formula metadata.
-pub(crate) fn load() -> Result<BTreeMap<String, PackageMeta>> {
+pub(crate) fn load() -> Result<BTreeMap<String, PackageFacts>> {
     let output = Command::new("brew")
         .args(["info", "--json=v2", "--installed"])
         .env("HOMEBREW_NO_AUTO_UPDATE", "1")
@@ -104,7 +108,7 @@ pub(crate) fn load() -> Result<BTreeMap<String, PackageMeta>> {
     parse(&text)
 }
 
-fn parse(text: &str) -> Result<BTreeMap<String, PackageMeta>> {
+fn parse(text: &str) -> Result<BTreeMap<String, PackageFacts>> {
     let info: BrewInfo = serde_json::from_str(text)?;
     let mut metadata = BTreeMap::new();
 
@@ -114,11 +118,11 @@ fn parse(text: &str) -> Result<BTreeMap<String, PackageMeta>> {
             .first()
             .and_then(|installed| installed.version.clone())
             .or_else(|| formula.versions.stable.clone());
-        let description = formula.desc.as_deref().and_then(sanitize_field);
+        let description = formula.desc.as_deref().and_then(clean);
 
         metadata.insert(
             formula.name.clone(),
-            PackageMeta {
+            PackageFacts {
                 package: formula.name,
                 version,
                 description,

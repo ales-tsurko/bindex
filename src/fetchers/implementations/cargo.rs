@@ -9,10 +9,49 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::{
-    error::Result,
-    managers::{Classified, Environment, ManagerBackend, Metadata, PackageMeta},
-};
+use crate::fetchers::{Classified, Environment, FetcherBase, PackageBackend, PackageFacts, Result};
+
+/// Cargo backend.
+#[derive(Debug)]
+pub(crate) struct CargoManager;
+
+impl FetcherBase for CargoManager {
+    fn id(&self) -> &'static str {
+        "org.rust-lang.cargo"
+    }
+
+    fn name(&self) -> &'static str {
+        "Cargo"
+    }
+
+    fn bin_dirs(&self, environment: &Environment) -> Vec<PathBuf> {
+        vec![environment.cargo_home.join("bin")]
+    }
+}
+
+impl PackageBackend for CargoManager {
+    // Keyed by binary name.
+    type Metadata = BTreeMap<String, PackageFacts>;
+
+    fn load(&self, environment: &Environment) -> Result<BTreeMap<String, PackageFacts>> {
+        load(&environment.cargo_home)
+    }
+
+    fn classify(
+        &self,
+        environment: &Environment,
+        canonical: &Path,
+        binary: &str,
+        metadata: &BTreeMap<String, PackageFacts>,
+    ) -> Option<Classified> {
+        let bin = environment.cargo_home.join("bin");
+        if !canonical.starts_with(bin) {
+            return None;
+        }
+        let meta = metadata.get(binary);
+        Some(Classified::from_facts(meta, None))
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct CargoInstalls {
@@ -26,45 +65,8 @@ struct CargoInstall {
     bins: Vec<String>,
 }
 
-/// Cargo backend.
-#[derive(Debug)]
-pub(crate) struct CargoManager;
-
-impl ManagerBackend for CargoManager {
-    fn id(&self) -> &'static str {
-        "org.rust-lang.cargo"
-    }
-
-    fn name(&self) -> &'static str {
-        "Cargo"
-    }
-
-    fn bin_dirs(&self, environment: &Environment) -> Vec<PathBuf> {
-        vec![environment.cargo_home.join("bin")]
-    }
-
-    fn load(&self, environment: &Environment) -> Result<BTreeMap<String, PackageMeta>> {
-        load(&environment.cargo_home)
-    }
-
-    fn classify(
-        &self,
-        environment: &Environment,
-        canonical: &Path,
-        binary: &str,
-        metadata: &Metadata,
-    ) -> Option<Classified> {
-        let bin = environment.cargo_home.join("bin");
-        if !canonical.starts_with(bin) {
-            return None;
-        }
-        let meta = metadata.get(self.id(), binary);
-        Some(Classified::from_meta(meta, None))
-    }
-}
-
 /// Load binary ownership from Cargo's install record.
-pub(crate) fn load(cargo_home: &Path) -> Result<BTreeMap<String, PackageMeta>> {
+pub(crate) fn load(cargo_home: &Path) -> Result<BTreeMap<String, PackageFacts>> {
     let path = cargo_home.join(".crates2.json");
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -74,7 +76,7 @@ pub(crate) fn load(cargo_home: &Path) -> Result<BTreeMap<String, PackageMeta>> {
     parse(&text)
 }
 
-fn parse(text: &str) -> Result<BTreeMap<String, PackageMeta>> {
+fn parse(text: &str) -> Result<BTreeMap<String, PackageFacts>> {
     let installs: CargoInstalls = serde_json::from_str(text)?;
     let mut metadata = BTreeMap::new();
 
@@ -88,7 +90,7 @@ fn parse(text: &str) -> Result<BTreeMap<String, PackageMeta>> {
         for binary in install.bins {
             metadata.insert(
                 binary,
-                PackageMeta {
+                PackageFacts {
                     package: package.to_owned(),
                     version: version.clone(),
                     description: None,

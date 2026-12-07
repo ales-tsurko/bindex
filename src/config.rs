@@ -1,16 +1,19 @@
-//! Configuration loading and defaults.
+//! Configuration, overrides, and validation.
 
 use std::{
+    collections::BTreeMap,
     env,
     ffi::OsString,
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use serde::Deserialize;
+use thiserror::Error;
 
-use crate::error::{Error, Result};
+use crate::helpers::clean;
 
 const DEFAULT_PROBE_TIMEOUT_MS: u64 = 2_000;
 const DEFAULT_JOBS: usize = 8;
@@ -22,14 +25,7 @@ pub(crate) struct Config {
     probe_timeout: Duration,
     jobs: usize,
     source: Option<PathBuf>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileConfig {
-    cache_dir: Option<PathBuf>,
-    probe_timeout_ms: Option<u64>,
-    jobs: Option<usize>,
+    overrides: Overrides,
 }
 
 impl Config {
@@ -38,6 +34,7 @@ impl Config {
         let source = config_path().filter(|path| path.is_file());
         let mut config = Self::from_file(source.as_deref())?;
         config.source = source;
+        config.overrides = Overrides::load_default()?;
         config.apply_environment()?;
         config.validate()?;
         Ok(config)
@@ -65,6 +62,7 @@ impl Config {
             ),
             jobs: file.jobs.unwrap_or(DEFAULT_JOBS),
             source: None,
+            overrides: Overrides::default(),
         })
     }
 
@@ -83,9 +81,14 @@ impl Config {
         self.probe_timeout
     }
 
-    /// Number of parallel probe workers.
+    /// Number of parallel workers.
     pub(crate) fn jobs(&self) -> usize {
         self.jobs
+    }
+
+    /// Description overrides loaded with the configuration.
+    pub(crate) fn overrides(&self) -> &Overrides {
+        &self.overrides
     }
 
     /// Configuration file that was loaded, when one exists.
@@ -117,14 +120,14 @@ impl Config {
         }
         if let Some(value) = timeout {
             let millis = value.parse::<u64>().map_err(|error| {
-                Error::Config(format!("BINDEX_PROBE_TIMEOUT_MS is not a number: {error}"))
+                Error::Invalid(format!("BINDEX_PROBE_TIMEOUT_MS is not a number: {error}"))
             })?;
             self.probe_timeout = Duration::from_millis(millis);
         }
         if let Some(value) = jobs {
             self.jobs = value
                 .parse::<usize>()
-                .map_err(|error| Error::Config(format!("BINDEX_JOBS is not a number: {error}")))?;
+                .map_err(|error| Error::Invalid(format!("BINDEX_JOBS is not a number: {error}")))?;
         }
         Ok(())
     }
@@ -136,17 +139,18 @@ impl Config {
             probe_timeout: Duration::from_secs(1),
             jobs: 1,
             source: None,
+            overrides: Overrides::default(),
         }
     }
 
     fn validate(&self) -> Result<()> {
         if self.probe_timeout.is_zero() {
-            return Err(Error::Config(String::from(
+            return Err(Error::Invalid(String::from(
                 "probe_timeout_ms must be greater than zero",
             )));
         }
         if self.jobs == 0 {
-            return Err(Error::Config(String::from(
+            return Err(Error::Invalid(String::from(
                 "jobs must be greater than zero",
             )));
         }
@@ -154,8 +158,133 @@ impl Config {
     }
 }
 
+/// Description overrides keyed by binary or package name.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Overrides {
+    binaries: BTreeMap<String, String>,
+    packages: BTreeMap<String, String>,
+}
+
+impl Overrides {
+    /// Load the overrides file next to the configuration, when it exists.
+    pub(crate) fn load_default() -> Result<Self> {
+        match default_path() {
+            Some(path) => Self::load(&path),
+            None => Ok(Self::default()),
+        }
+    }
+
+    /// Load overrides from a specific file. A missing file is empty overrides.
+    pub(crate) fn load(path: &Path) -> Result<Self> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(source) => {
+                return Err(Error::OverridesRead {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        let file: FileOverrides =
+            toml::from_str(&text).map_err(|source| Error::OverridesParse {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        Ok(Self::from_file(file))
+    }
+
+    /// Description for a binary, falling back to its package.
+    pub(crate) fn description(&self, binary: &str, package: Option<&str>) -> Option<&str> {
+        self.binaries
+            .get(binary)
+            .or_else(|| package.and_then(|package| self.packages.get(package)))
+            .map(String::as_str)
+    }
+
+    fn from_file(file: FileOverrides) -> Self {
+        Self {
+            binaries: sanitized(file.binaries),
+            packages: sanitized(file.packages),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    cache_dir: Option<PathBuf>,
+    probe_timeout_ms: Option<u64>,
+    jobs: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileOverrides {
+    #[serde(default)]
+    binaries: BTreeMap<String, String>,
+    #[serde(default)]
+    packages: BTreeMap<String, String>,
+}
+
+/// Configuration errors.
+#[derive(Debug, Error)]
+pub(crate) enum Error {
+    /// The configuration file could not be read.
+    #[error("failed to read config at {path}: {source}")]
+    ConfigRead {
+        /// Configuration file path.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The configuration file could not be parsed.
+    #[error("failed to parse config at {path}: {source}")]
+    ConfigParse {
+        /// Configuration file path.
+        path: PathBuf,
+        /// Underlying parse error.
+        #[source]
+        source: toml::de::Error,
+    },
+
+    /// A configuration value is invalid.
+    #[error("invalid config: {0}")]
+    Invalid(String),
+
+    /// The overrides file could not be read.
+    #[error("failed to read overrides at {path}: {source}")]
+    OverridesRead {
+        /// Overrides file path.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The overrides file could not be parsed.
+    #[error("failed to parse overrides at {path}: {source}")]
+    OverridesParse {
+        /// Overrides file path.
+        path: PathBuf,
+        /// Underlying parse error.
+        #[source]
+        source: toml::de::Error,
+    },
+}
+
+/// Result type used by configuration loading.
+pub(crate) type Result<T> = std::result::Result<T, Error>;
+
 fn config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|directory| directory.join("bindex").join("config.toml"))
+}
+
+/// Default overrides file path beside `config.toml`.
+pub(crate) fn default_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|directory| directory.join("bindex").join("overrides.toml"))
 }
 
 fn default_cache_dir() -> PathBuf {
@@ -164,11 +293,18 @@ fn default_cache_dir() -> PathBuf {
         .join("bindex")
 }
 
+fn sanitized(entries: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    entries
+        .into_iter()
+        .filter_map(|(key, value)| clean(&value).map(|value| (key, value)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::{path::PathBuf, time::Duration};
 
-    use super::{Config, DEFAULT_JOBS, FileConfig};
+    use super::{Config, DEFAULT_JOBS, Error, FileConfig, Overrides};
 
     #[test]
     fn parses_file_config() {
@@ -235,7 +371,53 @@ mod tests {
             probe_timeout: Duration::ZERO,
             jobs: DEFAULT_JOBS,
             source: None,
+            overrides: Overrides::default(),
         };
-        assert!(config.validate().is_err());
+        assert!(matches!(config.validate(), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn binary_overrides_beat_package_overrides() {
+        let overrides = Overrides::load(&write_overrides(
+            "[binaries]\ntool = \"specific tool\"\n\n[packages]\npkg = \"package tool\"\n",
+        ))
+        .expect("overrides");
+        assert_eq!(
+            overrides.description("tool", Some("pkg")),
+            Some("specific tool")
+        );
+        assert_eq!(
+            overrides.description("other", Some("pkg")),
+            Some("package tool")
+        );
+        assert_eq!(overrides.description("other", None), None);
+    }
+
+    #[test]
+    fn cleans_override_text() {
+        let overrides = Overrides::load(&write_overrides(
+            "[binaries]\ntool = \"  a   useful\\ttool  \"\n",
+        ))
+        .expect("overrides");
+        assert_eq!(overrides.description("tool", None), Some("a useful tool"));
+    }
+
+    #[test]
+    fn missing_overrides_are_empty() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let overrides = Overrides::load(&directory.path().join("missing.toml")).expect("overrides");
+        assert_eq!(overrides.description("tool", None), None);
+    }
+
+    #[test]
+    fn rejects_unknown_override_keys() {
+        let path = write_overrides("[other]\ntool = \"text\"\n");
+        Overrides::load(&path).unwrap_err();
+    }
+
+    fn write_overrides(text: &str) -> PathBuf {
+        let mut file = tempfile::NamedTempFile::new().expect("temp file");
+        std::io::Write::write_all(&mut file, text.as_bytes()).expect("overrides");
+        file.keep().expect("keep").1
     }
 }

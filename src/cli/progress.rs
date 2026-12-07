@@ -12,40 +12,7 @@ use std::sync::{Mutex, MutexGuard};
 use loom::sync::{Mutex, MutexGuard};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-use crate::{
-    managers::ManagerMetadata,
-    report::{Reporter, Stage},
-};
-
-/// Manager bars keyed by id.
-///
-/// The lock is isolated here so loom can model concurrent start/finish events.
-struct ManagerBars<T> {
-    bars: Mutex<BTreeMap<String, T>>,
-}
-
-impl<T> ManagerBars<T> {
-    fn new() -> Self {
-        Self {
-            bars: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    fn insert(&self, manager: String, bar: T) {
-        self.lock().insert(manager, bar);
-    }
-
-    fn remove(&self, manager: &str) -> Option<T> {
-        self.lock().remove(manager)
-    }
-
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, T>> {
-        match self.bars.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
-    }
-}
+use crate::fetchers::{Reporter, Stage};
 
 /// Progress renderer shared by indexing stages and worker threads.
 pub(crate) struct Progress {
@@ -73,6 +40,8 @@ impl Progress {
     }
 
     fn with_target(quiet: bool, bars: bool, target: ProgressDrawTarget) -> Self {
+        // Stage bars intentionally write directly to stderr; this target covers
+        // manager spinners and info lines.
         Self {
             quiet,
             bars,
@@ -91,7 +60,8 @@ impl Progress {
             bar.set_style(style);
         }
         bar.set_message(message.to_owned());
-        self.multi.add(bar.clone());
+        // Stage bars report directly: MultiProgress throttles redraws and fast
+        // stages finish before their first frame, leaving a stale 0/N bar.
         Some(bar)
     }
 
@@ -126,18 +96,15 @@ impl Reporter for Progress {
 
     fn stage(&self, message: &str, total: usize) -> Option<Box<dyn Stage + '_>> {
         let bar = self.bar(total, message)?;
-        Some(Box::new(StageBar {
-            progress: self,
-            bar,
-        }))
+        Some(Box::new(StageBar { bar }))
     }
 
-    fn manager_started(&self, manager: &ManagerMetadata) {
+    fn fetcher_started(&self, id: &str, name: &str) {
         if self.quiet {
             return;
         }
         if !self.bars {
-            self.info(&format!("{}: loading metadata", manager.name));
+            self.info(&format!("{name}: loading metadata"));
             return;
         }
 
@@ -145,43 +112,69 @@ impl Reporter for Progress {
         if let Ok(style) = ProgressStyle::with_template("{spinner} {msg}") {
             bar.set_style(style);
         }
-        bar.set_message(format!("{}: loading metadata", manager.name));
+        bar.set_message(format!("{name}: loading metadata"));
         bar.enable_steady_tick(Duration::from_millis(100));
-        self.multi.add(bar.clone());
-        self.managers.insert(manager.id.clone(), bar);
+        let bar = self.multi.add(bar);
+        self.managers.insert(id.to_owned(), bar);
     }
 
-    fn manager_finished(&self, manager: &ManagerMetadata, records: usize, elapsed: Duration) {
+    fn fetcher_finished(&self, id: &str, name: &str, succeeded: bool) {
         if self.bars
-            && let Some(bar) = self.managers.remove(&manager.id)
+            && let Some(bar) = self.managers.remove(id)
         {
             bar.finish_and_clear();
             self.multi.remove(&bar);
         }
-        self.info(&format!(
-            "{}: {} records in {:.1}s",
-            manager.name,
-            records,
-            elapsed.as_secs_f64()
-        ));
+        if !succeeded {
+            self.info(&format!("{name}: failed"));
+        }
     }
 }
 
-struct StageBar<'a> {
-    progress: &'a Progress,
+/// Manager bars keyed by id.
+///
+/// The lock is isolated here so loom can model concurrent start/finish events.
+struct ManagerBars<T> {
+    bars: Mutex<BTreeMap<String, T>>,
+}
+
+impl<T> ManagerBars<T> {
+    fn new() -> Self {
+        Self {
+            bars: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn insert(&self, manager: String, bar: T) {
+        self.lock().insert(manager, bar);
+    }
+
+    fn remove(&self, manager: &str) -> Option<T> {
+        self.lock().remove(manager)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, T>> {
+        match self.bars.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+struct StageBar {
     bar: ProgressBar,
 }
 
-impl Stage for StageBar<'_> {
+impl Stage for StageBar {
     fn advance(&self) {
         self.bar.inc(1);
+        self.bar.tick();
     }
 }
 
-impl Drop for StageBar<'_> {
+impl Drop for StageBar {
     fn drop(&mut self) {
-        self.bar.finish_and_clear();
-        self.progress.multi.remove(&self.bar);
+        self.bar.finish();
     }
 }
 
@@ -190,13 +183,12 @@ mod tests {
     use std::{
         io,
         sync::{Arc, Mutex},
-        time::Duration,
     };
 
-    use indicatif::{ProgressDrawTarget, TermLike};
+    use indicatif::{ProgressBar, ProgressDrawTarget, TermLike};
 
-    use super::Progress;
-    use crate::{managers::ManagerMetadata, report::Reporter};
+    use super::{Progress, StageBar};
+    use crate::fetchers::{Reporter, Stage};
 
     #[derive(Clone, Debug, Default)]
     struct CapturedOutput(Arc<Mutex<String>>);
@@ -259,9 +251,8 @@ mod tests {
         assert!(progress.stage("test", 10).is_none());
         progress.info("hidden");
         progress.summary(&[(String::from("test"), 1)], 1);
-        let manager = ManagerMetadata::new("dev.test", "test");
-        progress.manager_started(&manager);
-        progress.manager_finished(&manager, 1, Duration::from_millis(1));
+        progress.fetcher_started("dev.test", "test");
+        progress.fetcher_finished("dev.test", "test", true);
     }
 
     #[test]
@@ -290,10 +281,19 @@ mod tests {
         progress.summary(&[(String::from("test"), 1)], 1);
 
         let text = output.text();
-        assert!(text.contains("scanning"));
-        assert!(text.contains("1/2"));
         assert!(text.contains("found 2 executable paths"));
         assert!(text.contains("managers:"));
+    }
+
+    #[test]
+    fn stage_bar_advances() {
+        let output = CapturedOutput::default();
+        let target = ProgressDrawTarget::term_like(Box::new(output.clone()));
+        let bar = ProgressBar::with_draw_target(Some(2), target);
+        let stage = StageBar { bar };
+        stage.advance();
+
+        assert!(output.text().contains("1/2"));
     }
 }
 

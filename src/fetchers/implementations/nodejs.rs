@@ -9,94 +9,113 @@ use std::{
 
 use serde_json::Value;
 
-use super::package_from_relative;
 use crate::{
-    error::Result,
-    managers::{Classified, Environment, ManagerBackend, Metadata, PackageMeta, sanitize_field},
+    fetchers::{Classified, Environment, FetcherBase, PackageBackend, PackageFacts, Result},
+    helpers::{clean, package_from_relative},
 };
 
 const MAX_DEPTH: usize = 3;
 
-#[derive(Debug, Clone, Copy)]
-enum NodeKind {
-    Npm,
-    Bun,
-}
-
-/// npm or Bun backend.
 #[derive(Debug)]
-pub(crate) struct NodeManager {
-    kind: NodeKind,
-    prefix: PathBuf,
+pub(crate) struct NodejsManager {
+    kind: NodejsKind,
 }
 
-impl NodeManager {
-    pub(crate) fn npm(prefix: &Path) -> Self {
+impl NodejsManager {
+    pub(crate) fn npm() -> Self {
         Self {
-            kind: NodeKind::Npm,
-            prefix: prefix.to_path_buf(),
+            kind: NodejsKind::Npm,
         }
     }
 
-    pub(crate) fn bun(prefix: &Path) -> Self {
+    pub(crate) fn bun() -> Self {
         Self {
-            kind: NodeKind::Bun,
-            prefix: prefix.to_path_buf(),
+            kind: NodejsKind::Bun,
         }
     }
 
-    fn modules(&self) -> PathBuf {
+    fn modules(&self, environment: &Environment) -> Option<PathBuf> {
         match self.kind {
-            NodeKind::Npm => self.prefix.join("lib").join("node_modules"),
-            NodeKind::Bun => self
-                .prefix
-                .join("install")
-                .join("global")
-                .join("node_modules"),
+            NodejsKind::Npm => environment
+                .npm_prefix
+                .as_ref()
+                .map(|prefix| prefix.join("lib").join("node_modules")),
+            NodejsKind::Bun => Some(
+                environment
+                    .bun_install
+                    .join("install")
+                    .join("global")
+                    .join("node_modules"),
+            ),
+        }
+    }
+
+    fn bin_dir(&self, environment: &Environment) -> Option<PathBuf> {
+        match self.kind {
+            NodejsKind::Npm => environment
+                .npm_prefix
+                .as_ref()
+                .map(|prefix| prefix.join("bin")),
+            NodejsKind::Bun => Some(environment.bun_install.join("bin")),
         }
     }
 }
 
-impl ManagerBackend for NodeManager {
+impl FetcherBase for NodejsManager {
     fn id(&self) -> &'static str {
         match self.kind {
-            NodeKind::Npm => "com.npmjs.npm",
-            NodeKind::Bun => "sh.bun",
+            NodejsKind::Npm => "com.npmjs.npm",
+            NodejsKind::Bun => "sh.bun",
         }
     }
 
     fn name(&self) -> &'static str {
         match self.kind {
-            NodeKind::Npm => "npm",
-            NodeKind::Bun => "Bun",
+            NodejsKind::Npm => "npm",
+            NodejsKind::Bun => "Bun",
         }
     }
 
-    fn bin_dirs(&self, _environment: &Environment) -> Vec<PathBuf> {
-        vec![self.prefix.join("bin")]
+    fn bin_dirs(&self, environment: &Environment) -> Vec<PathBuf> {
+        self.bin_dir(environment).into_iter().collect()
     }
+}
 
-    fn load(&self, _environment: &Environment) -> Result<BTreeMap<String, PackageMeta>> {
-        Ok(load(&self.modules()))
+impl PackageBackend for NodejsManager {
+    // Keyed by binary name.
+    type Metadata = BTreeMap<String, PackageFacts>;
+
+    fn load(&self, environment: &Environment) -> Result<BTreeMap<String, PackageFacts>> {
+        let Some(modules) = self.modules(environment) else {
+            return Ok(BTreeMap::new());
+        };
+        Ok(load(&modules))
     }
 
     fn classify(
         &self,
-        _environment: &Environment,
+        environment: &Environment,
         canonical: &Path,
         binary: &str,
-        metadata: &Metadata,
+        metadata: &BTreeMap<String, PackageFacts>,
     ) -> Option<Classified> {
-        let modules = self.modules();
+        let modules = self.modules(environment)?;
         let relative = canonical.strip_prefix(modules).ok()?;
         let package = package_from_relative(relative);
-        let meta = metadata.get(self.id(), binary);
-        Some(Classified::from_meta(meta, package))
+        let meta = metadata.get(binary);
+        Some(Classified::from_facts(meta, package))
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum NodejsKind {
+    Npm,
+    Bun,
+}
+
+/// npm or Bun backend.
 /// Load global package metadata from a `node_modules` tree.
-pub(crate) fn load(root: &Path) -> BTreeMap<String, PackageMeta> {
+pub(crate) fn load(root: &Path) -> BTreeMap<String, PackageFacts> {
     let mut metadata = BTreeMap::new();
     if !root.is_dir() {
         return metadata;
@@ -110,7 +129,7 @@ pub(crate) fn load(root: &Path) -> BTreeMap<String, PackageMeta> {
             continue;
         };
         for binary in bins {
-            metadata.entry(binary).or_insert_with(|| PackageMeta {
+            metadata.entry(binary).or_insert_with(|| PackageFacts {
                 package: package.clone(),
                 version: meta.version.clone(),
                 description: meta.description.clone(),
@@ -152,12 +171,12 @@ fn collect_package_files(directory: &Path, depth: usize, files: &mut Vec<PathBuf
     }
 }
 
-fn read_package(path: &Path) -> Option<(String, PackageMeta, Vec<String>)> {
+fn read_package(path: &Path) -> Option<(String, PackageFacts, Vec<String>)> {
     let text = fs::read_to_string(path).ok()?;
     parse_package(&text)
 }
 
-fn parse_package(text: &str) -> Option<(String, PackageMeta, Vec<String>)> {
+fn parse_package(text: &str) -> Option<(String, PackageFacts, Vec<String>)> {
     let value: Value = serde_json::from_str(text).ok()?;
     let package = value.get("name")?.as_str()?.to_owned();
     let version = value
@@ -167,7 +186,7 @@ fn parse_package(text: &str) -> Option<(String, PackageMeta, Vec<String>)> {
     let description = value
         .get("description")
         .and_then(Value::as_str)
-        .and_then(sanitize_field);
+        .and_then(clean);
 
     // A string `bin` names the package binary; an object lists every binary.
     let bins = match value.get("bin") {
@@ -183,7 +202,7 @@ fn parse_package(text: &str) -> Option<(String, PackageMeta, Vec<String>)> {
 
     Some((
         package.clone(),
-        PackageMeta {
+        PackageFacts {
             package,
             version,
             description,
