@@ -1,6 +1,9 @@
 //! Application entrypoint and orchestration.
 
-use std::time::Instant;
+use std::{
+    io::{self, BufRead, IsTerminal, Write},
+    time::Instant,
+};
 
 use clap::Parser;
 use thiserror::Error;
@@ -26,7 +29,9 @@ fn dispatch(parsed: command::Cli, mut config: Config) -> Result<(), Error> {
     }
 
     match parsed.command {
-        Command::Update(arguments) => update(&config, arguments.no_probe, parsed.quiet),
+        Command::Update(arguments) => {
+            update(&config, arguments.no_probe, arguments.yes, parsed.quiet)
+        }
         Command::List(options) => {
             let cache = load_cache(&config)?;
             cli::write_list(&cache.entries, options.pretty)?;
@@ -58,7 +63,15 @@ fn dispatch(parsed: command::Cli, mut config: Config) -> Result<(), Error> {
     }
 }
 
-fn update(config: &Config, no_probe: bool, quiet: bool) -> Result<(), Error> {
+fn update(config: &Config, no_probe: bool, yes: bool, quiet: bool) -> Result<(), Error> {
+    if !yes && !confirm(no_probe)? {
+        return Ok(());
+    }
+
+    run_update(config, no_probe, quiet)
+}
+
+fn run_update(config: &Config, no_probe: bool, quiet: bool) -> Result<(), Error> {
     let started = Instant::now();
     let progress = Progress::new(quiet);
     let old = Cache::load(&config.cache_file())?
@@ -82,6 +95,52 @@ fn update(config: &Config, no_probe: bool, quiet: bool) -> Result<(), Error> {
     ));
     progress.summary(&manager_counts(&cache.entries), cache.entries.len());
     Ok(())
+}
+
+fn confirm(probe: bool) -> Result<bool, Error> {
+    if !io::stdin().is_terminal() {
+        return Err(Error::ConfirmationRequired);
+    }
+
+    let mut stderr = io::stderr().lock();
+    prompt(probe, &mut stderr)?;
+    let mut stdin = io::stdin().lock();
+    Ok(read_answer(&mut stdin, &mut stderr)?)
+}
+
+fn prompt(probe: bool, output: &mut impl Write) -> io::Result<()> {
+    writeln!(
+        output,
+        "This indexes many installed binaries and can take a few minutes."
+    )?;
+    if probe {
+        writeln!(
+            output,
+            "It also runs many of them with --help to read their descriptions."
+        )?;
+        writeln!(
+            output,
+            "Probing executes installed programs; only continue if you trust them."
+        )?;
+        writeln!(output, "Use --no-probe to skip probing.")?;
+    }
+    write!(output, "Continue? [Y/n] ")?;
+    output.flush()
+}
+
+fn read_answer(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<bool> {
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    let accepted = confirmed(&answer);
+    if !accepted {
+        writeln!(output, "aborted")?;
+    }
+    Ok(accepted)
+}
+
+fn confirmed(answer: &str) -> bool {
+    let answer = answer.trim().to_ascii_lowercase();
+    answer.is_empty() || matches!(answer.as_str(), "y" | "yes")
 }
 
 fn register_fetchers(registry: &mut Registry, config: &Config, no_probe: bool) {
@@ -142,11 +201,15 @@ pub(crate) enum Error {
     /// No index exists yet.
     #[error("no index at {0}; run `bindex update`")]
     CacheMissing(std::path::PathBuf),
+
+    /// An update needs confirmation when stdin is not interactive.
+    #[error("confirmation required; pass --yes to continue")]
+    ConfirmationRequired,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, dispatch};
+    use super::{Error, confirmed, dispatch, prompt, read_answer};
     use crate::{
         cli::{
             Command,
@@ -208,6 +271,52 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let config = Config::for_test(directory.path().to_path_buf());
         dispatch(cli(Command::Config), config).expect("config");
+    }
+
+    #[test]
+    fn accepts_yes_answers() {
+        assert!(confirmed(""));
+        assert!(confirmed("y"));
+        assert!(confirmed(" YES "));
+        assert!(!confirmed("n"));
+    }
+
+    #[test]
+    fn prompts_for_indexing_and_probing() {
+        let mut output = Vec::new();
+        prompt(true, &mut output).expect("prompt");
+        let text = String::from_utf8(output).expect("utf8");
+        assert!(text.contains("many installed binaries"));
+        assert!(text.contains("few minutes"));
+        assert!(text.contains("runs many of them with --help"));
+        assert!(text.contains("executes installed programs"));
+        assert!(text.contains("Use --no-probe"));
+    }
+
+    #[test]
+    fn prompts_without_probing() {
+        let mut output = Vec::new();
+        prompt(false, &mut output).expect("prompt");
+        let text = String::from_utf8(output).expect("utf8");
+        assert!(text.contains("many installed binaries"));
+        assert!(text.contains("few minutes"));
+        assert!(!text.contains("Probing"));
+        assert!(!text.contains("Use --no-probe"));
+    }
+
+    #[test]
+    fn reads_yes_and_no_answers() {
+        let mut output = Vec::new();
+        assert!(read_answer(&mut std::io::Cursor::new(b"y\n"), &mut output).expect("yes"));
+        assert!(output.is_empty());
+
+        let mut output = Vec::new();
+        assert!(read_answer(&mut std::io::Cursor::new(b"\n"), &mut output).expect("default"));
+        assert!(output.is_empty());
+
+        let mut output = Vec::new();
+        assert!(!read_answer(&mut std::io::Cursor::new(b"n\n"), &mut output).expect("no"));
+        assert!(String::from_utf8(output).expect("utf8").contains("aborted"));
     }
 
     #[test]

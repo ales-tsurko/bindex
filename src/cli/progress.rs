@@ -40,8 +40,6 @@ impl Progress {
     }
 
     fn with_target(quiet: bool, bars: bool, target: ProgressDrawTarget) -> Self {
-        // Stage bars intentionally write directly to stderr; this target covers
-        // manager spinners and info lines.
         Self {
             quiet,
             bars,
@@ -51,17 +49,15 @@ impl Progress {
     }
 
     fn bar(&self, length: usize, message: &str) -> Option<ProgressBar> {
-        if self.quiet || !self.bars {
+        if self.quiet || !self.bars || length == 0 {
             return None;
         }
 
-        let bar = ProgressBar::new(length as u64);
-        if let Ok(style) = ProgressStyle::with_template("{bar:40} {pos}/{len} {msg}") {
+        let bar = self.multi.add(ProgressBar::new(length as u64));
+        if let Ok(style) = ProgressStyle::with_template("{bar:20} {pos}/{len} {msg}") {
             bar.set_style(style);
         }
         bar.set_message(message.to_owned());
-        // Stage bars report directly: MultiProgress throttles redraws and fast
-        // stages finish before their first frame, leaving a stale 0/N bar.
         Some(bar)
     }
 
@@ -96,7 +92,10 @@ impl Reporter for Progress {
 
     fn stage(&self, message: &str, total: usize) -> Option<Box<dyn Stage + '_>> {
         let bar = self.bar(total, message)?;
-        Some(Box::new(StageBar { bar }))
+        Some(Box::new(StageBar {
+            bar,
+            multi: &self.multi,
+        }))
     }
 
     fn fetcher_started(&self, id: &str, name: &str) {
@@ -122,7 +121,6 @@ impl Reporter for Progress {
         if self.bars
             && let Some(bar) = self.managers.remove(id)
         {
-            bar.finish_and_clear();
             self.multi.remove(&bar);
         }
         if !succeeded {
@@ -161,20 +159,21 @@ impl<T> ManagerBars<T> {
     }
 }
 
-struct StageBar {
+struct StageBar<'a> {
     bar: ProgressBar,
+    multi: &'a MultiProgress,
 }
 
-impl Stage for StageBar {
+impl Stage for StageBar<'_> {
     fn advance(&self) {
         self.bar.inc(1);
         self.bar.tick();
     }
 }
 
-impl Drop for StageBar {
+impl Drop for StageBar<'_> {
     fn drop(&mut self) {
-        self.bar.finish();
+        self.multi.remove(&self.bar);
     }
 }
 
@@ -185,10 +184,10 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
-    use indicatif::{ProgressBar, ProgressDrawTarget, TermLike};
+    use indicatif::{ProgressDrawTarget, TermLike};
 
-    use super::{Progress, StageBar};
-    use crate::fetchers::{Reporter, Stage};
+    use super::Progress;
+    use crate::fetchers::Reporter;
 
     #[derive(Clone, Debug, Default)]
     struct CapturedOutput(Arc<Mutex<String>>);
@@ -277,6 +276,7 @@ mod tests {
 
         let stage = progress.stage("scanning", 2).expect("stage");
         stage.advance();
+        assert!(progress.stage("empty", 0).is_none());
         progress.info("found 2 executable paths");
         progress.summary(&[(String::from("test"), 1)], 1);
 
@@ -288,9 +288,8 @@ mod tests {
     #[test]
     fn stage_bar_advances() {
         let output = CapturedOutput::default();
-        let target = ProgressDrawTarget::term_like(Box::new(output.clone()));
-        let bar = ProgressBar::with_draw_target(Some(2), target);
-        let stage = StageBar { bar };
+        let progress = captured(false, &output);
+        let stage = progress.stage("test", 2).expect("stage");
         stage.advance();
 
         assert!(output.text().contains("1/2"));

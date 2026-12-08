@@ -41,8 +41,9 @@ only the binary and its description; package, manager, version, and description
 still participate in matching and ranking. When the description is package-level
 rather than binary-specific, it is prefixed with the package name in dim text,
 for example `llvm: Next-gen compiler infrastructure`. Enter prints the selected
-binary to stdout, and Esc cancels. Pass an initial query to start with text
-already typed:
+binary to stdout, and Esc cancels. With the zsh integration loaded,
+`bindex search` inserts the selection into the command line instead. Pass an
+initial query to start with text already typed:
 
 ```sh
 bindex search git

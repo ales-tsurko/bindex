@@ -61,14 +61,14 @@ bp_index_is_stale() {
 
 bp_ensure_index() {
     if [ ! -f "$BP_INDEX_FILE" ]; then
-        "$BP_BINDEX" update --no-probe || bp_die "initial index build failed"
+        "$BP_BINDEX" update --no-probe --yes || bp_die "initial index build failed"
         BP_REFRESH=1
         return
     fi
 
     # An old schema or corrupt cache is rebuilt before it reaches fzf.
     if ! "$BP_BINDEX" list >/dev/null 2>&1; then
-        "$BP_BINDEX" update --no-probe || bp_die "index rebuild failed"
+        "$BP_BINDEX" update --no-probe --yes || bp_die "index rebuild failed"
         BP_REFRESH=1
         return
     fi
@@ -93,7 +93,7 @@ bp_refresh_in_background() {
     if mkdir "$bp_lock" 2>/dev/null; then
         (
             trap 'rmdir "$bp_lock" 2>/dev/null' 0 1 2 15
-            nohup "$BP_BINDEX" update >"$BP_CACHE_DIR/update.log" 2>&1
+            nohup "$BP_BINDEX" update --yes >"$BP_CACHE_DIR/update.log" 2>&1
         ) &
     fi
 }

@@ -15,13 +15,21 @@ use crate::{
 
 const ZSH: &str = r#"# eval "$(bindex shell-init zsh)"
 bindex() {
-  if [ "$#" -eq 0 ]; then
-    local selected
-    selected=$(command bindex search) || return
-    [ -n "$selected" ] && print -z -- "$selected"
+  if [ "$#" -gt 0 ] && [ "$1" != search ]; then
+    command bindex "$@"
     return
   fi
-  command bindex "$@"
+  if [ ! -t 1 ]; then
+    command bindex "$@"
+    return
+  fi
+  local selected
+  if [ "$#" -le 1 ]; then
+    selected=$(command bindex search) || return
+  else
+    selected=$(command bindex search "${@:2}") || return
+  fi
+  [ -n "$selected" ] && print -z -- "$selected"
 }
 "#;
 
@@ -79,6 +87,10 @@ pub(crate) struct Update {
     /// Skip `--help` probing.
     #[arg(long)]
     pub(crate) no_probe: bool,
+
+    /// Skip the confirmation prompt.
+    #[arg(short, long)]
+    pub(crate) yes: bool,
 }
 
 #[derive(Debug, Args)]
